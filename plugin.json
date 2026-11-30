@@ -1,0 +1,30 @@
+{
+  "pluginmetadataversion": 2,
+  "name": "Container Formats Pack",
+  "type": [
+    "helper"
+  ],
+  "api": [
+    "python3"
+  ],
+  "description": "Identifies and extracts entries from archive, firmware and installer containers",
+  "longdescription": "# Container Formats Pack\n\nIdentifies and unpacks firmware, installer and archive containers inside Binary Ninja, in pure Python (no external tools, no network).\n\n## Commands (Plugins > Container Pack)\n\n| Command | What it does |\n|---|---|\n| Identify Container | Report of the format, header and every entry (size, file offset, time, SHA-256); nothing is written. |\n| Extract All Entries... | Writes every readable entry, empty directories and a JSON manifest into a new folder; optionally unpacks nested containers. |\n| Extract One Entry... | Saves one chosen entry. |\n| Open Entry in New Tab... | Opens one entry (a kernel, an embedded CAB, ...) in a new Binary Ninja tab. |\n| Annotate Entry Offsets | Comments and tags where uncompressed entries start in the file. |\n| Scan for Embedded Containers... | Finds containers anywhere in a firmware blob or self-extractor and works with one. |\n\n## Formats\n\n7-Zip (LZMA, LZMA2, PPMd, BCJ2, Deflate64, all branch filters, AES with password), Microsoft Cabinet (MSZIP, Quantum, LZX), SquashFS 2.x-4.0 (gzip, xz, lzma, LZO, LZ4, zstd; both byte orders), ISO 9660 with Rock Ridge, Joliet and El Torito, UDF 1.02-2.60, raw CD sector images, OLE2 compound files (MSI, Office; property sets, OLE packages), Electron ASAR, PyInstaller (CArchive and PYZ, encrypted PYZ), Android boot, vendor boot and sparse images, and UF2.\n\n## Settings (Settings > Container Pack)\n\nExtraction limit (MiB), default 256: the most data one command decompresses or extracts (everything is held in memory). Input size limit (MiB), default 2048. Formats: the formats tried during detection.\n",
+  "license": {
+    "name": "MIT",
+    "text": "MIT License\n\nCopyright (c) 2026 Kazuma Matsumoto\n\nPermission is hereby granted, free of charge, to any person obtaining a copy\nof this software and associated documentation files (the \"Software\"), to deal\nin the Software without restriction, including without limitation the rights\nto use, copy, modify, merge, publish, distribute, sublicense, and/or sell\ncopies of the Software, and to permit persons to whom the Software is\nfurnished to do so, subject to the following conditions:\n\nThe above copyright notice and this permission notice shall be included in all\ncopies or substantial portions of the Software.\n\nTHE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR\nIMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,\nFITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE\nAUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER\nLIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,\nOUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE\nSOFTWARE.\n"
+  },
+  "platforms": [
+    "Darwin",
+    "Linux",
+    "Windows"
+  ],
+  "installinstructions": {
+    "Darwin": "Install via the Extension Manager (Plugins > Manage Extensions).",
+    "Linux": "Install via the Extension Manager (Plugins > Manage Extensions).",
+    "Windows": "Install via the Extension Manager (Plugins > Manage Extensions)."
+  },
+  "dependencies": {},
+  "version": "1.0.0",
+  "author": "Kazuma Matsumoto",
+  "minimumbinaryninjaversion": 10601
+}

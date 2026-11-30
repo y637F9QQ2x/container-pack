@@ -1,0 +1,9 @@
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "--import-mode=importlib -q"
+
+[tool.coverage.run]
+source = ["container_pack/core"]
+
+[tool.coverage.report]
+show_missing = true

@@ -1,0 +1,327 @@
+from __future__ import annotations
+
+import struct
+
+import pytest
+
+import _fuzz
+import _vectors as v
+import builders as b
+from container_pack.core import iso9660 as iso
+from container_pack.core.errors import LimitError, ParseError
+from container_pack.core.limits import MAX_DEPTH
+
+PVD = 16 * 2048
+
+
+def _records(data: bytes, extent: int = None, size: int = None):
+    volume, _joliet = iso.read_volumes(data)
+    extent = volume.root_extent if extent is None else extent
+    size = volume.root_size if size is None else size
+    records, problem = iso._read_directory(data, volume, extent, size)
+    assert problem == ""
+    return volume, records
+
+
+def _patch_u32_both(image: bytearray, offset: int, value: int) -> None:
+    struct.pack_into("<I", image, offset, value)
+    struct.pack_into(">I", image, offset + 4, value)
+
+
+# -- known answers from real tools -------------------------------------------------
+
+
+def test_pycdlib_plain_iso9660_names():
+    data = v.load("pycdlib_plain.iso")
+    assert iso.detect(data)
+    entries = iso.extract(data)
+    assert [(e.name, e.data) for e in entries] == [
+        ("EMPTY", b""), ("HELLO.TXT", v.HELLO), ("SUB/RANDOM.BIN", v.RANDOM_BIN), ("SUB/DEEPER/TEXT.TXT", v.TEXT)]
+    for entry in entries[1:]:
+        assert data[entry.offset:entry.offset + entry.size] == entry.data
+    rows = dict(iso.info(data))
+    assert rows["Volume identifier"] == "PLAIN" and rows["Joliet"] == "no"
+    assert rows["Hierarchy used"] == "primary (ISO 9660 names)" and rows["Path table directories"] == "3"
+
+
+def test_pycdlib_joliet_unicode_names():
+    data = v.load("pycdlib_joliet.iso")
+    entries = {e.name: e.data for e in iso.extract(data)}
+    assert entries == {"café 日本 long name.txt": b"unicode\n", "hello.txt": v.HELLO,
+                       "sub/random.bin": v.RANDOM_BIN}
+    assert dict(iso.info(data))["Hierarchy used"] == "Joliet"
+
+
+def test_pycdlib_rock_ridge_deep_tree_and_symlink():
+    entries = {e.name: e for e in iso.extract(v.load("pycdlib_rr_deep.iso"))}
+    assert entries["Hello World.txt"].data == v.HELLO
+    assert entries["link"].error == "symbolic link to Hello World.txt"
+    deep = "/".join(f"dir{i}" for i in range(1, 11)) + "/deep file.txt"
+    assert entries[deep].data == b"deep file\n"
+
+
+def test_xorriso_rock_ridge_and_joliet():
+    data = v.load("xorriso_rr_joliet.iso")
+    entries = {e.name: e for e in iso.extract(data)}
+    for name, content in v.POSIX_FILES.items():
+        assert entries[name].data == content, name
+    assert entries["link_to_hello"].error == "symbolic link to hello.txt"
+    assert entries["a_fifo"].error == "FIFO"
+    rows = dict(iso.info(data))
+    assert rows["Volume identifier"] == "TESTVOL" and rows["Joliet"] == "yes"
+    assert rows["Hierarchy used"] == "primary (Rock Ridge)"
+
+
+# -- round trips -----------------------------------------------------------------
+
+
+def test_round_trip_plain():
+    files = {"HELLO.TXT": b"hello", "DIR/SUB/FILE.BIN": bytes(range(256)) * 20, "EMPTY.DAT": b"", "NOEXT": b"x"}
+    entries = {e.name: e.data for e in iso.extract(b.iso_image(files, dirs=["EMPTYDIR"]))}
+    assert entries == files
+
+
+def test_round_trip_joliet():
+    files = {"hello.txt": b"hi", "dir/long name with spaces.bin": b"x" * 5000, "日本/ü.txt": b"u"}
+    assert {e.name: e.data for e in iso.extract(b.iso_image(files, joliet=True))} == files
+
+
+def test_rock_ridge_is_preferred_over_joliet():
+    image = b.iso_image({"MixedCase Name.txt": b"m"}, joliet=True, rock_ridge=True)
+    (entry,) = iso.extract(image)
+    assert entry.name == "MixedCase Name.txt"
+    assert dict(iso.info(image))["Hierarchy used"] == "primary (Rock Ridge)"
+
+
+def test_rock_ridge_links_devices_relocation_and_continuations():
+    image = b.iso_image(
+        {"hello.txt": b"hi", "a/b/c/deep.txt": b"deep", "a/b/other.txt": b"o"},
+        rock_ridge=True,
+        symlinks={"abs": "/etc/passwd", "rel": "../a/./b"},
+        modes={"fifo": 0o010644, "chr": 0o020644, "blk": 0o060644, "sock": 0o140644},
+        relocate=["a/b"],
+        continuation=True,
+    )
+    entries = {e.name: e for e in iso.extract(image)}
+    assert entries["hello.txt"].data == b"hi"
+    assert entries["a/b/c/deep.txt"].data == b"deep"  # followed through the CL placeholder
+    assert entries["a/b/other.txt"].data == b"o"
+    assert entries["abs"].error == "symbolic link to /etc/passwd"
+    assert entries["rel"].error == "symbolic link to ../a/./b"
+    assert [entries[n].error for n in ("fifo", "chr", "blk", "sock")] == [
+        "FIFO", "character device", "block device", "socket"]
+    assert not any(name.startswith("rr_moved/") for name in entries)  # RE directories are skipped
+
+
+def test_multi_extent_files_are_concatenated():
+    data = bytes(range(256)) * 40
+    (entry,) = iso.extract(b.iso_image({"big.bin": data}, multi_extent={"big.bin": 4096}))
+    assert entry.data == data and entry.offset is None and entry.note == "multi-extent file (3 extents)"
+
+
+def test_many_records_span_directory_sectors():
+    files = {f"FILE{index:04d}.BIN": bytes([index % 256]) * (index % 7) for index in range(300)}
+    entries = iso.extract(b.iso_image(files))
+    assert {e.name: e.data for e in entries} == files
+
+
+# -- damage ----------------------------------------------------------------------
+
+
+def test_path_table_fallback_when_the_root_record_is_broken():
+    image = bytearray(b.iso_image({"HELLO.TXT": b"hello", "DIR/INNER.TXT": b"inner"}))
+    _patch_u32_both(image, PVD + 156 + 2, 0x00FFFFFF)  # root directory extent far outside the image
+    entries = {e.name: e.data for e in iso.extract(bytes(image))}
+    assert entries == {"HELLO.TXT": b"hello", "DIR/INNER.TXT": b"inner"}
+    volume, _ = iso.read_volumes(bytes(image))
+    assert [path for path, _extent in iso.parse_path_table(bytes(image), volume)] == ["", "DIR"]
+
+
+def test_path_table_fallback_for_joliet():
+    image = bytearray(b.iso_image({"hello.txt": b"h", "dir/x.txt": b"x"}, joliet=True))
+    _patch_u32_both(image, PVD + 2048 + 156 + 2, 0x00FFFFFF)
+    assert {e.name: e.data for e in iso.extract(bytes(image))} == {"hello.txt": b"h", "dir/x.txt": b"x"}
+
+
+def test_unusable_root_and_path_table():
+    image = bytearray(b.iso_image({"HELLO.TXT": b"hello"}))
+    _patch_u32_both(image, PVD + 156 + 2, 0x00FFFFFF)
+    struct.pack_into("<I", image, PVD + 140, 0x00FFFFFF)
+    with pytest.raises(ParseError, match="both unusable"):
+        iso.extract(bytes(image))
+
+
+def test_directory_loops_are_not_followed():
+    image = bytearray(b.iso_image({"A/X.TXT": b"x", "TOP.TXT": b"t"}))
+    volume, records = _records(bytes(image))
+    subdir = next(r for r in records if r.name == b"A")
+    _patch_u32_both(image, subdir.offset + 2, volume.root_extent)
+    _patch_u32_both(image, subdir.offset + 10, volume.root_size)
+    assert [e.name for e in iso.extract(bytes(image))] == ["TOP.TXT"]
+
+
+def test_nesting_limit():
+    path = "/".join(["D"] * (MAX_DEPTH + 3)) + "/F.TXT"
+    entries = iso.extract(b.iso_image({path: b"deep"}))
+    assert any("deeper than" in e.error for e in entries)
+    assert not any(e.ok for e in entries)
+
+
+def test_broken_records_and_extents_become_error_entries():
+    image = bytearray(b.iso_image({"A.TXT": b"a", "B.TXT": b"b", "C.TXT": b"c", "SUB/D.TXT": b"d"}))
+    volume, records = _records(bytes(image))
+    by_name = {r.name: r for r in records}
+    struct.pack_into("<I", image, by_name[b"A.TXT;1"].offset + 10, 0x7FFFFFFF)  # size beyond the image
+    image[by_name[b"B.TXT;1"].offset + 26] = 1  # interleaved: 1-block units, no gap
+    sub = by_name[b"SUB"]
+    _patch_u32_both(image, sub.offset + 2, 0x00FFFFFF)  # subdirectory extent outside the image
+    entries = {e.name: e for e in iso.extract(bytes(image))}
+    assert "runs past the end of the image" in entries["A.TXT"].error
+    assert entries["B.TXT"].data == b"b" and entries["B.TXT"].note == "interleaved"
+    assert entries["C.TXT"].data == b"c"
+    assert entries["SUB/"].error == "directory extent lies outside the image"
+
+
+def test_malformed_record_stops_the_directory_listing():
+    image = bytearray(b.iso_image({"A.TXT": b"a", "B.TXT": b"b"}))
+    _volume, records = _records(bytes(image))
+    target = next(r for r in records if r.name == b"B.TXT;1")
+    image[target.offset] = 20  # shorter than the 34-byte minimum
+    entries = iso.extract(bytes(image))
+    assert [e.name for e in entries] == ["/", "A.TXT"]
+    assert "malformed directory record" in entries[0].error
+
+
+def test_oversized_name_and_truncated_directory():
+    image = bytearray(b.iso_image({"A.TXT": b"a"}))
+    _volume, records = _records(bytes(image))
+    image[records[2].offset + 32] = 250  # identifier longer than the record
+    assert "oversized name" in iso.extract(bytes(image))[0].error
+    image = b.iso_image({"A.TXT": b"a"})
+    volume, _ = iso.read_volumes(image)
+    end = volume.root_extent * 2048 + 1000
+    records, problem = iso._read_directory(image[:end], volume, volume.root_extent, volume.root_size)
+    assert problem == "directory runs past the end of the image" and len(records) == 3
+
+
+def test_incomplete_multi_extent_file():
+    image = bytearray(b.iso_image({"BIG.BIN": b"z" * 5000}, multi_extent={"BIG.BIN": 2048}))
+    _volume, records = _records(bytes(image))
+    last = [r for r in records if r.name == b"BIG.BIN;1"][-1]
+    image[last.offset + 25] |= 0x80
+    (entry,) = iso.extract(bytes(image))
+    assert entry.error == "multi-extent file is incomplete"
+    image = bytearray(b.iso_image({"BIG.BIN": b"z" * 5000, "SUB/X": b"x"}, multi_extent={"BIG.BIN": 2048}))
+    _volume, records = _records(bytes(image))
+    first = [r for r in records if r.name == b"BIG.BIN;1"][0]
+    image[first.offset + 33:first.offset + 36] = b"BAG"  # the continuation no longer matches
+    names = {e.name: e for e in iso.extract(bytes(image))}
+    assert names["BAG.BIN"].error == "multi-extent file is incomplete"
+
+
+def test_volume_descriptor_errors():
+    image = bytearray(b.iso_image({"A.TXT": b"a"}))
+    struct.pack_into("<H", image, PVD + 128, 1000)
+    with pytest.raises(ParseError, match="block size"):
+        iso.extract(bytes(image))
+    image = bytearray(b.iso_image({"A.TXT": b"a"}))
+    image[PVD] = 3  # partition descriptor instead of the primary
+    with pytest.raises(ParseError, match="no primary volume descriptor"):
+        iso.extract(bytes(image))
+    joliet = bytearray(b.iso_image({"a.txt": b"a"}, joliet=True))
+    struct.pack_into("<H", joliet, PVD + 2048 + 128, 3)  # unusable Joliet volume is ignored
+    assert iso.extract(bytes(joliet))[0].name == "A.TXT"
+
+
+def test_not_an_iso():
+    for data in (b"", bytes(PVD + 2048), b"CD001" * 10000):
+        assert not iso.detect(data)
+        with pytest.raises(ParseError):
+            iso.extract(data)
+        with pytest.raises(ParseError):
+            iso.info(data)
+    assert not iso.detect(3.5)  # type: ignore[arg-type]
+
+
+def test_overlapping_extents_are_bounded_by_the_output_limit():
+    files = {"BIG.BIN": b"B" * 200_000}
+    files.update({f"S{index:03d}": b"s" for index in range(60)})
+    image = bytearray(b.iso_image(files))
+    _volume, records = _records(bytes(image))
+    big = next(r for r in records if r.name == b"BIG.BIN;1")
+    for record in records:
+        if record.name.startswith(b"S"):
+            _patch_u32_both(image, record.offset + 2, big.extent)
+            _patch_u32_both(image, record.offset + 10, big.size)
+    with pytest.raises(LimitError):
+        iso.extract(bytes(image), max_decomp=4_000_000)
+    assert len(iso.extract(bytes(image), max_decomp=20_000_000)) == 61
+
+
+def test_truncated_inputs():
+    image = b.iso_image({"A.TXT": b"a" * 100, "D/B.TXT": b"b"}, rock_ridge=True, joliet=True)
+    count = 0
+    for end in list(range(PVD - 1, PVD + 10 * 2048, 61)) + [len(image) - 1]:
+        _fuzz.check(iso.extract, iso.detect, image[:end], iso.info)
+        count += 1
+    assert count > 300
+
+
+def test_fuzz():
+    seeds = [
+        b.iso_image({"A.TXT": b"a" * 100, "D/B.TXT": b"b", "E/F/G.TXT": b"g"}, rock_ridge=True, joliet=True,
+                    symlinks={"L": "A.TXT"}),
+        b.iso_image({"x.bin": b"x" * 3000}, joliet=True, multi_extent={"x.bin": 1024}),
+        b.iso_image({"a/b/c.txt": b"c"}, rock_ridge=True, relocate=["a/b"], continuation=True),
+    ]
+    focus = (PVD, PVD + 12 * 2048)
+    assert _fuzz.run(iso, seeds, focus=focus) == _fuzz.ITERATIONS
+
+
+def test_symlink_component_records():
+    # SL component records: flags 0x01 = continues in the next record, 0x02 = ".", 0x04 = "..", 0x08 = root
+    assert iso._symlink_target([b"\x08\x00" + b"\x00\x03usr" + b"\x01\x02lo" + b"\x00\x03cal"]) == "/usr/local"
+    assert iso._symlink_target([b"\x04\x00\x02\x00\x00\x01x"]) == "/".join(["..", ".", "x"])
+    assert iso._symlink_target([b"\x04\x00", b"\x01\x01a", b"\x00\x01b"]) == "../ab"  # spans SL entries
+    assert iso._symlink_target([b"\x01\x02ab"]) == "ab"  # a dangling continuation is kept
+    assert iso._symlink_target([b"\x00\x05ab"]) == "ab"  # a short final component is taken as is
+
+
+def test_path_table_walk_edge_cases():
+    image = bytearray(b.iso_image({"HELLO.TXT": b"hello", "DIR/INNER.TXT": b"inner"}))
+    volume, _ = iso.read_volumes(bytes(image))
+    _patch_u32_both(image, PVD + 156 + 2, 0x00FFFFFF)  # force the path-table fallback
+    table = volume.path_table_lba * 2048
+    struct.pack_into("<I", image, table + 10 + 2, volume.root_extent)  # DIR's entry now points at the root
+    entries = iso.extract(bytes(image))
+    assert [e.name for e in entries] == ["HELLO.TXT"]  # each extent is listed once
+    image = bytearray(b.iso_image({"HELLO.TXT": b"hello", "DIR/INNER.TXT": b"inner"}))
+    _patch_u32_both(image, PVD + 156 + 2, 0x00FFFFFF)
+    struct.pack_into("<I", image, table + 10 + 2, 0x00FFFFF0)  # DIR's extent outside the image
+    names = {e.name: e for e in iso.extract(bytes(image))}
+    assert names["DIR/"].error == "directory extent lies outside the image"
+
+
+def test_path_table_problems_are_reported():
+    image = bytearray(b.iso_image({"A.TXT": b"a", "B.TXT": b"b"}))
+    volume, records = _records(bytes(image))
+    _patch_u32_both(image, PVD + 156 + 2, 0x00FFFFFF)
+    target = next(r for r in records if r.name == b"B.TXT;1")
+    image[target.offset] = 20
+    entries = iso.extract(bytes(image))
+    assert [e.name for e in entries] == ["/", "A.TXT"] and "malformed" in entries[0].error
+
+
+def test_path_table_parsing_rules():
+    deep = "/".join(["D"] * 70) + "/F.TXT"
+    image = b.iso_image({deep: b"x", "E/G.TXT": b"g"})
+    volume, _ = iso.read_volumes(image)
+    paths = [path for path, _extent in iso.parse_path_table(image, volume)]
+    assert paths[0] == "" and "E" in paths
+    assert max(p.count("/") for p in paths) == MAX_DEPTH - 1 and len(paths) < 72  # deeper levels are dropped
+    broken = bytearray(image)
+    table = volume.path_table_lba * 2048
+    struct.pack_into("<H", broken, table + 10 + 6, 99)  # second entry names a parent that does not exist yet
+    assert iso.parse_path_table(bytes(broken), volume) == [("", volume.root_extent)]
+    empty = iso.Volume(False, 2048, 0, 0, 0, 0, 10 ** 6, "", "")
+    assert iso.parse_path_table(image, empty) == []

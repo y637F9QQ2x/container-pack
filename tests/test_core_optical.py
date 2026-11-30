@@ -1,0 +1,368 @@
+"""UDF, El Torito, raw CD sectors, multi-session discs and the other ISO 9660 additions."""
+
+from __future__ import annotations
+
+import struct
+
+import pytest
+
+import _fuzz
+import _vectors as v
+import builders as b
+from container_pack.core import iso9660 as iso
+from container_pack.core import udf
+from container_pack.core.errors import LimitError, ParseError
+from container_pack.core.limits import Budget, Collector
+
+PVD = 16 * 2048
+POSIX_WITHOUT_FIFO = {name: data for name, data in v.POSIX_FILES.items()}
+
+
+def _check_tree(entries, with_fifo=True):
+    by_name = {e.name: e for e in entries}
+    for name, content in v.POSIX_FILES.items():
+        assert by_name[name].data == content, name
+    assert by_name["link_to_hello"].error == "symbolic link to hello.txt"
+    if with_fifo:
+        assert by_name["a_fifo"].error == "FIFO"
+
+
+# -- UDF ----------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("name, revision", [
+    ("udf_only_0x0102.img", "1.02"), ("udf_only_0x0150.img", "1.50"), ("udf_only_0x0200.img", "2.00"),
+    ("udf_only_0x0201.img", "2.01"),
+])
+def test_udf_only_images(name, revision):
+    data = v.load(name)
+    assert iso.detect(data) and udf.detect(data)
+    entries = iso.extract(data)
+    _check_tree(entries)
+    rows = dict(iso.info(data))
+    assert rows["Hierarchy used"] == f"UDF {revision}" and "Volume identifier" not in rows
+    assert rows["UDF"].startswith(f"revision {revision}, 2048-byte blocks, volume 'UDFONLY'")
+    directories = {path for path, _when in entries.directories}
+    assert {"emptydir", "sub", "sub/deeper", "d1/d2"} <= directories
+
+
+def test_udf_with_512_byte_blocks():
+    data = v.load("udf_hd_512.img")
+    entries = {e.name: e for e in iso.extract(data)}
+    for name, content in v.POSIX_FILES.items():
+        assert entries[name].data == content
+    assert "512-byte blocks" in dict(iso.info(data))["UDF"]
+
+
+def test_udf_embedded_data_offsets_point_into_the_image():
+    data = v.load("udf_only_0x0201.img")
+    for entry in iso.extract(data):
+        if entry.ok and entry.offset is not None:
+            assert data[entry.offset:entry.offset + entry.size] == entry.data
+    small = {e.name: e for e in iso.extract(data)}["hello.txt"]
+    assert small.offset is not None  # stored inside its file entry (embedded allocation)
+
+
+def test_udf_virtual_partition():
+    data = v.load("udf_empty_2.50.img")
+    volume = udf.parse(data)
+    assert [p.kind for p in volume.maps] == ["physical", "virtual"] and volume.revision == "2.50"
+    assert iso.extract(data) == []
+    assert dict(iso.info(data))["Hierarchy used"] == "UDF 2.50"
+
+
+
+def test_udf_metadata_partition_written_by_windows():
+    data = v.load("udf_win_2.50.img")
+    volume = udf.parse(data)
+    assert [(p.kind, p.number) for p in volume.maps] == [("physical", 8192), ("metadata", 8192)]
+    assert volume.revision == "2.50" and volume.block_size == 512
+    entries = {e.name: e for e in iso.extract(data)}
+    assert set(entries) == {"hello.txt", "big.bin", "sub/inner.txt"}
+    assert entries["hello.txt"].data == b"hello udf 2.50 \r\n"
+    assert entries["sub/inner.txt"].data == b"inner \r\n"
+    assert entries["big.bin"].data == bytes(range(256)) * 40
+    for entry in entries.values():
+        assert entry.offset is not None and data[entry.offset:entry.offset + entry.size] == entry.data
+        assert entry.mtime is not None and entry.mtime > 1.7e9
+    rows = dict(iso.info(data))
+    assert rows["UDF"] == "revision 2.50, 512-byte blocks, volume 'META250', 3 files"
+    assert rows["Hierarchy used"] == "UDF 2.50"
+
+
+def test_udf_metadata_partition_damage_fails_cleanly():
+    data = v.load("udf_win_2.50.img")
+    volume = udf.parse(data)
+    metadata = volume.maps[1]
+    start = volume.partitions[metadata.number]
+    fe = (start + metadata.metadata_file) * volume.block_size
+    broken = bytearray(data)
+    broken[fe + 4] ^= 0xFF  # the metadata file entry's tag checksum
+    with pytest.raises(ParseError, match="bad descriptor tag"):
+        udf.parse(bytes(broken))
+    reader = udf._Reader(data, volume, Budget(1 << 20))
+    with pytest.raises(ParseError, match="outside the metadata file"):
+        reader.physical(1, 1 << 30)
+    alone = udf.Volume(volume.block_size, volume.revision, "", "", dict(volume.partitions),
+                       [udf._Partition("metadata", 8192, metadata.metadata_file)], (0, 0), [])
+    with pytest.raises(ParseError, match="without a physical partition"):
+        udf._Reader(data, alone, Budget(1 << 20)).physical(0, 0)
+    reader._meta_extents[1] = [(-1, 1 << 20, 1)]
+    with pytest.raises(ParseError, match="unrecorded extent"):
+        reader.physical(1, 0)
+
+
+def test_udf_bridge_prefers_the_richer_tree():
+    stub = v.load("udf_stub_bridge_260.iso")
+    entries = {e.name: e for e in iso.extract(stub)}
+    assert set(entries) == {"README.TXT", "setup.exe", "sources/install.wim", "boot/bcd"}
+    assert entries["sources/install.wim"].data.startswith(b"MSWIM")
+    rows = dict(iso.info(stub))
+    assert rows["Hierarchy used"].startswith("UDF") and "holds only 1 of the 4 entries" in rows["Note"]
+    bridge = v.load("udf_bridge_102.iso")  # both trees are complete: Rock Ridge (with the symlink) wins
+    _check_tree(iso.extract(bridge), with_fifo=False)
+    rows = dict(iso.info(bridge))
+    assert rows["Hierarchy used"] == "primary (Rock Ridge)" and "Note" not in rows
+
+
+def test_udf_damage_falls_back_or_fails_cleanly():
+    data = bytearray(v.load("udf_bridge_102.iso"))
+    volume = udf.parse(bytes(data))
+    lvd_found = False
+    for sector in range(len(data) // 2048):  # break the logical volume descriptor's tag checksum
+        raw = data[sector * 2048:sector * 2048 + 16]
+        if struct.unpack_from("<H", raw)[0] == 6 and udf._tag_ok(raw):
+            data[sector * 2048 + 4] ^= 0xFF
+            lvd_found = True
+    assert lvd_found and volume.block_size == 2048
+    rows = dict(iso.info(bytes(data)))
+    assert rows["Hierarchy used"] == "primary (Rock Ridge)"
+    assert any("UDF file system ignored" in value for key, value in iso.info(bytes(data)) if key == "Warning")
+    only = bytearray(v.load("udf_only_0x0201.img"))
+    for sector in range(len(only) // 2048):
+        raw = only[sector * 2048:sector * 2048 + 16]
+        if struct.unpack_from("<H", raw)[0] == 6 and udf._tag_ok(raw):
+            only[sector * 2048 + 4] ^= 0xFF
+    with pytest.raises(ParseError, match="no logical volume descriptor"):
+        iso.extract(bytes(only))
+
+
+def test_udf_helpers():
+    assert udf._cs0(b"\x08abc") == "abc" and udf._cs0(b"\x10\x00a\x00b") == "ab" and udf._cs0(b"") == ""
+    assert udf._cs0(b"\x07raw") == "raw"
+    assert udf._dstring(b"\x08LABEL" + bytes(26) + bytes([6])) == "LABEL"
+    assert udf._dstring(b"") == ""
+    assert udf._mode(0x1CE7 | (0x1F << 10)) == 0o777 and udf._mode(0) == 0
+    stamp = struct.pack("<HhBBBBBBBB", 0x1000 | 60, 2024, 5, 6, 8, 8, 9, 0, 0, 0)
+    assert udf._timestamp(stamp) == 1714979289.0  # 08:08:09 at UTC+1 is 07:08:09 UTC
+    assert udf._timestamp(struct.pack("<HhBBBBBBBB", 0x1000 | 0xF801, 2024, 5, 6, 7, 8, 9, 0, 0, 0)) == 1714979289.0
+    assert udf._timestamp(struct.pack("<HhBBBBBBBB", 0, 2024, 13, 6, 7, 8, 9, 0, 0, 0)) is None
+    assert udf._timestamp(b"short") is None
+    assert udf._symlink_target(b"\x02\x00\x00\x00" + b"\x05\x04\x00\x00\x08usr" + b"\x03\x00\x00\x00") == "/usr/.."
+    assert udf._symlink_target(b"\x04\x00\x00\x00\x05\x02\x00\x00\x08x") == "./x"
+    assert not udf.detect(b"") and not udf.detect(bytes(40000))
+    with pytest.raises(ParseError, match="no UDF volume"):
+        udf.parse(bytes(40000))
+
+
+def test_udf_limits_and_corrupt_entries():
+    data = v.load("udf_only_0x0201.img")
+    with pytest.raises(LimitError):
+        iso.extract(data, max_decomp=5000)
+    volume = udf.parse(data)
+    sink = Collector(Budget(1 << 20))
+    assert udf.extract_into(data, volume, sink) == 6 and udf.count_files(data, volume) == 8
+    broken = bytearray(data)
+    position = broken.find(b"\x01\x01")
+    damaged = 0
+    while position >= 0:  # every file identifier descriptor loses its tag checksum
+        if udf._tag_ok(bytes(broken[position:position + 16])):
+            broken[position + 4] ^= 0xFF
+            damaged += 1
+        position = broken.find(b"\x01\x01", position + 1)
+    assert damaged >= 8
+    entries = iso.extract(bytes(broken))
+    assert entries and all(e.error for e in entries) and "file identifier" in entries[0].error
+
+
+# -- El Torito -----------------------------------------------------------------------------
+
+
+def test_el_torito_no_emulation_and_uefi():
+    data = v.load("eltorito.iso")
+    entries = {e.name: e for e in iso.extract(data)}
+    bios, uefi = entries["[BOOT]/1-BIOS-NoEmul.img"], entries["[BOOT]/2-UEFI-NoEmul.img"]
+    assert bios.data == entries["boot/loader.bin"].data and "size taken from the file" in bios.note
+    assert uefi.data == entries["boot/efi.img"].data and len(uefi.data) == 65536
+    assert data[bios.offset:bios.offset + bios.size] == bios.data
+    assert dict(iso.info(data))["El Torito boot images"] == "2"
+
+
+def test_el_torito_floppy_emulation():
+    data = v.load("eltorito_floppy.iso")
+    entries = {e.name: e for e in iso.extract(data)}
+    floppy = entries["[BOOT]/1-BIOS-Floppy1.44M.img"]
+    assert len(floppy.data) == 1474560 and floppy.data == entries["boot/floppy.img"].data
+
+
+def _catalog_image(entries, validation_ok=True, hard_disk_mbr=None):
+    """An ISO whose boot record points at a hand-built boot catalog in a spare sector."""
+    image = bytearray(b.iso_image({"A.TXT": b"a" * 3000}))
+    image += bytes(2048 * 8)
+    catalog_sector = len(image) // 2048 - 6
+    boot_sector = catalog_sector + 1
+    validation = bytearray(struct.pack("<BBH24sHBB", 1, 0, 0, b"CPTEST", 0, 0x55, 0xAA))
+    struct.pack_into("<H", validation, 28, (-sum(struct.unpack("<16H", validation))) & 0xFFFF)
+    if not validation_ok:
+        validation[28] ^= 1
+    catalog = bytes(validation)
+    for media, count, platform, header in entries:
+        if header is not None:
+            catalog += struct.pack("<BBH28s", header, platform, 1, b"")
+        catalog += struct.pack("<BBHBBHI20s", 0x88, media, 0, 0, 0, count, boot_sector, b"")
+    image[catalog_sector * 2048:catalog_sector * 2048 + len(catalog)] = catalog
+    if hard_disk_mbr is not None:
+        image[boot_sector * 2048:boot_sector * 2048 + 512] = hard_disk_mbr
+    # boot record volume descriptor replaces the terminator, which moves one sector on
+    descriptors = PVD + 2048
+    while image[descriptors] != 255:
+        descriptors += 2048
+    image[descriptors + 2048:descriptors + 4096] = image[descriptors:descriptors + 2048]
+    record = bytearray(2048)
+    record[0:7] = b"\x00CD001\x01"
+    record[7:7 + 23] = b"EL TORITO SPECIFICATION"
+    struct.pack_into("<I", record, 0x47, catalog_sector)
+    image[descriptors:descriptors + 2048] = record
+    return bytes(image), boot_sector
+
+
+def test_hand_built_catalogs():
+    mbr = bytearray(512)
+    struct.pack_into("<II", mbr, 446 + 8, 1, 3)  # one partition: sectors 1-3 -> a 2048-byte image
+    mbr[510:512] = b"\x55\xaa"
+    data, boot_sector = _catalog_image([(4, 1, 0, None), (0, 4, 0xEF, 0x90), (2, 1, 0x02, 0x91)], hard_disk_mbr=mbr)
+    entries = {e.name: e for e in iso.extract(data) if e.name.startswith("[BOOT]")}
+    assert len(entries["[BOOT]/1-BIOS-HardDisk.img"].data) == 2048
+    assert len(entries["[BOOT]/2-UEFI-NoEmul.img"].data) == 2048
+    floppy = entries["[BOOT]/3-Mac-Floppy1.44M.img"]
+    assert floppy.error.startswith("boot image at") and floppy.declared_size == 1474560
+    no_mbr, _ = _catalog_image([(4, 2, 0, None)])
+    (disk,) = [e for e in iso.extract(no_mbr) if e.name.startswith("[BOOT]")]
+    assert len(disk.data) == 1024 and "without a usable partition table" in disk.note
+    broken, _ = _catalog_image([(0, 4, 0, None)], validation_ok=False)
+    assert not [e for e in iso.extract(broken) if e.name.startswith("[BOOT]")]
+    assert "checksum mismatch" in dict(iso.info(broken))["El Torito"]
+    with pytest.raises(ParseError, match="lies outside"):
+        iso.boot_entries(b"", 5)
+    with pytest.raises(ParseError, match="validation entry"):
+        iso.boot_entries(bytes(4096), 1)
+    assert boot_sector > 16
+
+
+# -- raw sectors, sessions, ISO 9660:1999, extended attributes, interleaving ------------------
+
+
+def _raw(cooked: bytes, size: int, user: int) -> bytes:
+    out = bytearray()
+    for index in range(len(cooked) // 2048):
+        sector = bytearray(size)
+        if size == 2352:
+            sector[0:12] = b"\x00" + b"\xff" * 10 + b"\x00"
+            sector[15] = 1 if user == 16 else 2
+        else:
+            sector[0:8] = b"\x00\x00\x08\x00\x00\x00\x08\x00"
+        sector[user:user + 2048] = cooked[index * 2048:(index + 1) * 2048]
+        out += sector
+    return bytes(out)
+
+
+@pytest.mark.parametrize("size, user, label", iso.RAW_LAYOUTS)
+def test_raw_sector_images(size, user, label):
+    cooked = b.iso_image({"HELLO.TXT": b"hello", "BIG.BIN": bytes(range(256)) * 20})
+    data = _raw(cooked, size, user)
+    assert iso.detect(data)
+    entries = {e.name: e for e in iso.extract(data)}
+    assert entries["HELLO.TXT"].data == b"hello" and entries["BIG.BIN"].data == bytes(range(256)) * 20
+    hello = entries["HELLO.TXT"]
+    assert data[hello.offset:hello.offset + 5] == b"hello"
+    assert entries["BIG.BIN"].offset is None  # spans several raw sectors
+    assert dict(iso.info(data))["Sector layout"] == label
+
+
+def test_raw_detection_needs_a_valid_sync_or_subheader():
+    cooked = b.iso_image({"A.TXT": b"a"})
+    data = bytearray(_raw(cooked, 2352, 16))
+    data[16 * 2352 + 1] ^= 0xFF  # broken sync pattern
+    assert not iso.detect(bytes(data))
+    data = bytearray(_raw(cooked, 2336, 8))
+    data[16 * 2336 + 4] ^= 0xFF  # the two subheader copies disagree
+    assert not iso.detect(bytes(data))
+
+
+def test_multi_session_disc_shows_the_last_session():
+    data = v.load("multisession.iso")
+    assert {e.name: e.data for e in iso.extract(data)} == {"one.txt": b"first session\n",
+                                                           "two.txt": b"second session\n"}
+    assert dict(iso.info(data))["Sessions"].startswith("2 (the last, at sector 342")
+    primary, _joliet = iso.read_volumes(data)
+    assert primary.root_extent > 342
+
+
+def test_nested_iso_file_is_not_a_session():
+    inner = b.iso_image({"INNER.TXT": b"inner"})
+    outer = b.iso_image({"OUTER.TXT": b"outer", "NESTED.ISO": inner})
+    assert [e.name for e in iso.extract(outer)] == ["NESTED.ISO", "OUTER.TXT"]
+
+
+def test_iso9660_1999_enhanced_volume():
+    data = v.load("iso1999.iso")
+    entries = {e.name: e.data for e in iso.extract(data)}
+    assert entries[v.UNICODE_NAME] == v.UNICODE_BODY and entries["sub/deeper/text.txt"] == v.TEXT
+    assert dict(iso.info(data))["ISO 9660 hierarchy"] == "ISO 9660:1999 enhanced volume"
+
+
+def _records(image: bytes):
+    volume, _ = iso.read_volumes(image)
+    records, _problem = iso._read_directory(image, volume, volume.root_extent, volume.root_size)
+    return volume, records
+
+
+def test_extended_attribute_records_are_skipped():
+    image = bytearray(b.iso_image({"A.TXT": b"XARXAR" * 400 + b"payload"}))
+    _volume, records = _records(bytes(image))
+    record = next(r for r in records if r.name == b"A.TXT;1")
+    image[record.offset + 1] = 1  # one block of extended attributes precedes the data
+    struct.pack_into("<I", image, record.offset + 10, len(b"payload") + 2400 - 2048)
+    (entry,) = iso.extract(bytes(image))
+    assert entry.data == (b"XARXAR" * 400 + b"payload")[2048:]
+
+
+def test_interleaved_files():
+    content = bytes(range(256)) * 32  # 8192 bytes = four 2048-byte blocks
+    image = bytearray(b.iso_image({"I.BIN": content}))
+    _volume, records = _records(bytes(image))
+    record = next(r for r in records if r.name == b"I.BIN;1")
+    image[record.offset + 26] = 1  # file unit size: 1 block
+    image[record.offset + 27] = 1  # interleave gap: 1 block
+    struct.pack_into("<I", image, record.offset + 10, 4096)
+    (entry,) = iso.extract(bytes(image))
+    assert entry.data == content[:2048] + content[4096:6144] and entry.note == "interleaved"
+    assert entry.offset is None
+    image[record.offset + 26] = 0  # a gap without a unit size is invalid
+    (entry,) = iso.extract(bytes(image))
+    assert "zero file unit size" in entry.error
+
+
+def test_record_dates_and_rock_ridge_modes():
+    image = b.iso_image({"run.sh": b"#!"}, rock_ridge=True, modes={"run.sh": 0o100755})
+    (entry,) = iso.extract(image)
+    assert entry.mode == 0o755
+    assert iso._record_time(bytes(7)) is None
+    assert iso._record_time(bytes([124, 5, 6, 7, 8, 9, 4])) == 1714979289.0 - 3600
+    assert iso._record_time(bytes([124, 13, 6, 7, 8, 9, 0])) is None
+
+
+def test_fuzz_optical_formats():
+    seeds = [v.load("udf_only_0x0201.img")[:0x90000], v.load("eltorito.iso")[:0x30000],
+             _raw(b.iso_image({"A.TXT": b"a"}), 2352, 16)]
+    assert _fuzz.run(iso, seeds, iterations=400, focus=(0x8000, 0x8000 + 0x800 * 40)) == 400
