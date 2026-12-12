@@ -1,8 +1,9 @@
 """PyInstaller CArchive ("PKG") packages, usually appended to a bootloader executable.
 
-Reference: PyInstaller ``PyInstaller/archive/writers.py`` (``CArchiveWriter``,
-``ZlibArchiveWriter``), ``PyInstaller/loader/pyimod01_archive.py`` and
-``bootloader/src/pyi_archive.h``.  The archive ends with a cookie:
+The CArchive and ZlibArchive (PYZ) formats are described in the "Advanced
+Topics" chapter of the PyInstaller manual; the byte layout below is the one
+of the archives PyInstaller writes.  No PyInstaller code is used.  The
+archive ends with a cookie:
 
 * PyInstaller >= 2.1: ``!8sIIii64s`` -- magic ``MEI\\014\\013\\012\\013\\016``,
   package length, TOC offset, TOC length, Python version, Python library name;
@@ -15,7 +16,8 @@ NUL-padded name.  Compressed entries are zlib streams.  The magic is
 searched from the end of the file; a candidate whose TOC does not fit is
 skipped.
 
-What the entries become (as pyinstxtractor does it):
+What the entries become (the same output layout pyinstxtractor uses, so
+existing decompiler workflows apply):
 
 * scripts (``s``) and modules (``m``/``M``), stored as bare marshalled code
   objects since PyInstaller 5.3, get a ``.pyc`` header and suffix so
@@ -37,15 +39,15 @@ import struct
 import zlib
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
 from . import aes
 from .decompress import inflate
-from .errors import LimitError, ParseError
+from .errors import Cancelled, LimitError, ParseError
 from .limits import DEFAULT_MAX_DECOMP, Budget, Collector, entry_cap, size_text
 from .model import Entry
 from .names import printable
-from .reader import as_bytes
+from .reader import as_bytes, rfind
 
 __all__ = ["NAME", "TITLE", "detect", "extract", "info", "find_archive", "Archive", "TocEntry", "MAGIC",
            "read_pyz", "PyzEntry", "pyc_header", "unmarshal"]
@@ -62,6 +64,12 @@ PYZ_MAGIC = b"PYZ\x00"
 PYZ_MODULE, PYZ_PACKAGE, PYZ_DATA, PYZ_NAMESPACE = 0, 1, 2, 3
 CRYPTO_KEY_MODULE = "pyimod00_crypto_key"
 MAX_MARSHAL_DEPTH = 32
+#: Distinct ``--key`` candidates tried (a real crypto-key module holds one key).
+MAX_KEY_CANDIDATES = 64
+#: Encrypted PYZ entries for which no candidate worked before the key search is given up.
+MAX_KEY_SEARCHES = 8
+#: Encrypted bytes (16-byte counter block included) decrypted to test a key candidate.
+KEY_TEST_BYTES = 16 + 1024
 #: ``pyc`` magic numbers (little-endian 16-bit value before ``\r\n``) by Python version.
 PYC_MAGIC = MappingProxyType({
     (3, 6): 3379, (3, 7): 3394, (3, 8): 3413, (3, 9): 3425, (3, 10): 3439, (3, 11): 3495, (3, 12): 3531,
@@ -162,7 +170,7 @@ def find_archive(data: bytes) -> Archive:
     data = as_bytes(data)
     end = len(data)
     for _ in range(MAX_CANDIDATES):
-        pos = data.rfind(MAGIC, 0, end)
+        pos = rfind(data, MAGIC, 0, end)  # windowed: no single search over the whole file
         if pos < 0:
             break
         archive = _candidate(data, pos)
@@ -175,6 +183,8 @@ def find_archive(data: bytes) -> Archive:
 def detect(data: bytes) -> bool:
     try:
         find_archive(data)
+    except Cancelled:
+        raise
     except (ParseError, TypeError):
         return False
     return True
@@ -236,7 +246,7 @@ class _Unmarshal:
             value = -magnitude if size < 0 else magnitude
         elif kind in "uta":
             raw = self._take(self._count())
-            value = raw.decode("utf-8", errors="surrogateescape") if kind in "ut" else raw.decode("latin-1")
+            value = raw.decode("utf-8", errors="replace") if kind in "ut" else raw.decode("latin-1")
         elif kind == "A":
             value = self._take(self._count()).decode("latin-1")
         elif kind in "zZ":
@@ -334,12 +344,13 @@ def _magic_for(version: Tuple[int, int]) -> Optional[bytes]:
 
 
 def _key_candidates(module: bytes) -> List[bytes]:
-    found: List[bytes] = []
+    """Distinct 16-character string constants of a crypto-key module (at most :data:`MAX_KEY_CANDIDATES`)."""
+    found: Dict[bytes, None] = {}
     for match in _KEY_CANDIDATE.finditer(module):
-        key = match.group(1) or match.group(2)
-        if key not in found:
-            found.append(key)
-    return found
+        found.setdefault(match.group(1) or match.group(2), None)
+        if len(found) >= MAX_KEY_CANDIDATES:
+            break
+    return list(found)
 
 
 def _decrypt(blob: bytes, key: bytes) -> bytes:
@@ -356,6 +367,7 @@ def _pyz_entries(sink: Collector, budget: Budget, label: str, blob: bytes, versi
         return None, 0
     header = pyc_header(magic, version)
     key: Optional[bytes] = None
+    failed_searches = 0  # encrypted entries no candidate decrypted
     added = 0
     for item in entries:
         if item.typecode in (PYZ_PACKAGE, PYZ_NAMESPACE):
@@ -372,8 +384,10 @@ def _pyz_entries(sink: Collector, budget: Budget, label: str, blob: bytes, versi
         stored = blob[item.offset:item.offset + item.length]
         note = "encrypted with --key; decrypted" if encrypted else ""
         if encrypted:
-            if key is None:
+            if key is None and failed_searches < MAX_KEY_SEARCHES:
                 key = next((k for k in keys if _decrypts(stored, k)), None)
+                if key is None:
+                    failed_searches += 1
             if key is None:
                 sink.fail(name, "encrypted (PyInstaller --key) and no working key was found in "
                           f"{CRYPTO_KEY_MODULE}", declared_size=item.length)
@@ -397,7 +411,8 @@ def _decrypts(stored: bytes, key: bytes) -> bool:
     if len(stored) < 18:
         return False
     try:
-        zlib.decompressobj().decompress(_decrypt(stored, key), 64)
+        # CTR: a prefix decrypts to the same leading plaintext, and 1 KiB is ample for 64 bytes of zlib output
+        zlib.decompressobj().decompress(_decrypt(stored[:KEY_TEST_BYTES], key), 64)
     except zlib.error:
         return False
     return True
@@ -446,7 +461,15 @@ def extract(data: bytes, max_decomp: int = DEFAULT_MAX_DECOMP) -> List[Entry]:
         if item.type_code in "mM" and blob[2:4] == b"\r\n":
             magic = blob[:4]
     magic = magic or _magic_for(version)
-    keys = [key for item, _name, blob in blobs if item.name == CRYPTO_KEY_MODULE for key in _key_candidates(blob)]
+    keys: List[bytes] = []
+    seen: Set[bytes] = set()
+    for item, _name, blob in blobs:
+        if item.name != CRYPTO_KEY_MODULE or len(keys) >= MAX_KEY_CANDIDATES:
+            continue
+        for key in _key_candidates(blob):
+            if key not in seen and len(keys) < MAX_KEY_CANDIDATES:
+                seen.add(key)
+                keys.append(key)
     for item, name, blob in blobs:
         kind = TYPE_CODES.get(item.type_code, f"type {item.type_code!r}")
         offset = item.offset if item.compressed == 0 else None

@@ -22,9 +22,9 @@ from typing import Callable, Dict, Iterable, List, Optional, Tuple
 from . import (android_boot, android_sparse, android_vendor_boot, asar, cab, cfb, iso9660, pyinstaller, sevenzip,
                squashfs, uf2)
 from .errors import Cancelled, LimitError, ParseError, PasswordRequired
-from .limits import DEFAULT_MAX_DECOMP, Budget, shared_budget
+from .limits import DEFAULT_MAX_DECOMP, Budget, check_cancelled, shared_budget
 from .model import Entry
-from .reader import as_bytes
+from .reader import BytesLike, as_bytes, find
 
 __all__ = ["Format", "Analysis", "Hit", "FORMATS", "names", "get", "detect", "analyze", "scan", "nested",
            "no_format_message", "SCAN_WINDOW", "MAX_SCAN_HITS"]
@@ -40,11 +40,14 @@ class Format:
     extract: Callable[..., List[Entry]]
     info: Callable[..., List[Tuple[str, str]]]
     accepts_password: bool = False
+    #: ``info`` takes ``max_decomp`` (it decodes data, e.g. a compressed 7z header).
+    info_accepts_limit: bool = False
 
 
 def _format(module: ModuleType) -> Format:
     accepts = "password" in inspect.signature(module.extract).parameters
-    return Format(module.NAME, module.TITLE, module.detect, module.extract, module.info, accepts)
+    info_limit = "max_decomp" in inspect.signature(module.info).parameters
+    return Format(module.NAME, module.TITLE, module.detect, module.extract, module.info, accepts, info_limit)
 
 
 #: Detection order: formats identified by a magic number at offset 0 first,
@@ -117,6 +120,8 @@ def detect(data: bytes, enabled: Optional[Iterable[str]] = None) -> List[Format]
             continue
         try:
             matched = fmt.detect(data)
+        except Cancelled:
+            raise
         except Exception:  # pragma: no cover - detectors are total; last line of defence
             matched = False
         if matched:
@@ -175,9 +180,10 @@ def analyze(
         fmt = found[0]
         also = tuple(other.title for other in found[1:])
     options: Dict[str, object] = {"password": password} if fmt.accepts_password and password is not None else {}
+    info_options: Dict[str, object] = dict(options, max_decomp=max_decomp) if fmt.info_accepts_limit else options
     try:
         with shared_budget(None):  # describing the header is not part of the extraction's work
-            info = tuple(fmt.info(data, **options))
+            info = tuple(fmt.info(data, **info_options))
     except ParseError:  # includes LimitError; the entries are what matter
         info = ()
     meter = Budget(max_decomp)  # charges the enclosing shared budget, if any
@@ -226,13 +232,15 @@ _MAGICS = MappingProxyType({
 })
 
 
-def _extent(name: str, window: bytes) -> int:
+def _extent(name: str, window: BytesLike) -> int:
     """Bytes a validated container covers, from its header (0 when it cannot be told cheaply)."""
     try:
-        if name == "uf2":
+        if name == "uf2":  # *window* is a memoryview of the rest of the data (no copy)
             count = 0
             while (count + 1) * uf2.BLOCK_SIZE <= len(window) and uf2._valid_block(window, count * uf2.BLOCK_SIZE):
                 count += 1
+                if not count & 0xFFF:
+                    check_cancelled()
             return count * uf2.BLOCK_SIZE
         if name == "iso9660":
             primary = iso9660._session(window, iso9660.FIRST_DESCRIPTOR).primary
@@ -244,6 +252,8 @@ def _extent(name: str, window: bytes) -> int:
         if name == "7z":
             _start, offset, size = struct.unpack_from("<IQQ", window, 8)
             return sevenzip.SIGNATURE_HEADER_SIZE + offset + size
+    except Cancelled:
+        raise
     except (ParseError, struct.error, IndexError):
         return 0
     return 0
@@ -268,25 +278,33 @@ def scan(data: bytes, enabled: Optional[Iterable[str]] = None, limit: int = MAX_
             continue
         fmt = get(name)
         spans = covered.setdefault(name, [])
-        position = data.find(magic)
+        position = find(data, magic)
         checked = 0
         while position >= 0 and len(hits) < limit and checked < 4 * limit:
             base = position - delta
-            inside = any(start < base < end for start, end in spans)
-            if base >= 0 and base not in hits and not inside:
+            ends = [end for start, end in spans if start < base < end]
+            if ends:
+                # every base up to the farthest end of the spans holding this one is inside a span too
+                position = find(data, magic, max(ends) + delta)
+                continue
+            if base >= 0 and base not in hits:
                 checked += 1
                 window = data[base:base + SCAN_WINDOW]
                 try:
                     accepted = fmt.detect(window)
+                except Cancelled:
+                    raise
                 except Exception:  # pragma: no cover - detectors are total
                     accepted = False
                 if accepted:
                     hits[base] = fmt
-                    spans.append((base, base + _extent(name, window if name != "uf2" else data[base:])))
-            position = data.find(magic, position + 1)
+                    spans.append((base, base + _extent(name, window if name != "uf2" else memoryview(data)[base:])))
+            position = find(data, magic, position + 1)
     if "pyinstaller" in allowed and len(hits) < limit:
         try:
             archive = pyinstaller.find_archive(data)
+        except Cancelled:
+            raise
         except ParseError:
             pass
         else:

@@ -1,4 +1,4 @@
-"""The pure-Python decoders: branch filters, BCJ2, PPMd, AES, Deflate64, LZO, LZ4, Zstandard, LZX, Quantum."""
+"""The pure-Python decoders: branch filters, BCJ2, AES, Deflate64, LZO, LZ4, Zstandard and LZX."""
 
 from __future__ import annotations
 
@@ -9,7 +9,8 @@ import zlib
 import pytest
 
 import _vectors as v
-from container_pack.core import aes, decompress, filters, inflate, lz, lzx, ppmd, quantum, zstd
+import builders as b
+from container_pack.core import aes, decompress, filters, inflate, lz, lzx, zstd
 from container_pack.core.errors import LimitError, OutputOverflow, ParseError
 from container_pack.core.limits import Budget
 
@@ -32,40 +33,6 @@ def _mutations(blob: bytes, count: int = 60, seed: int = 1):
 
 
 # -- filters -------------------------------------------------------------------------------
-
-
-def _arm64_encode(data: bytes, start: int = 0) -> bytes:
-    """Reference ARM64 encoder (xz src/liblzma/simple/arm64.c, is_encoder=true)."""
-    out = bytearray(data)
-    for i in range(0, len(out) & ~3, 4):
-        pc = (start + i) & 0xFFFFFFFF
-        instr = struct.unpack_from("<I", out, i)[0]
-        if instr >> 26 == 0x25:
-            instr = 0x94000000 | ((instr + (pc >> 2)) & 0x03FFFFFF)
-        elif instr & 0x9F000000 == 0x90000000:
-            src = ((instr >> 29) & 3) | ((instr >> 3) & 0x001FFFFC)
-            if (src + 0x00020000) & 0x001C0000:
-                continue
-            dest = (src + (pc >> 12)) & 0xFFFFFFFF
-            instr &= 0x9000001F
-            instr |= (dest & 3) << 29
-            instr |= (dest & 0x0003FFFC) << 3
-            instr |= (-(dest & 0x00020000)) & 0x00E00000
-        struct.pack_into("<I", out, i, instr & 0xFFFFFFFF)
-    return bytes(out)
-
-
-@pytest.mark.parametrize("start", [0, 0x1000, 0xFFFFF000])
-def test_arm64_round_trip(start):
-    sample = v.CODE + bytes(3)
-    assert filters.arm64(_arm64_encode(sample, start), start) == sample
-    assert filters.arm64(b"\x01\x02") == b"\x01\x02"
-
-
-def test_riscv_small_inputs_and_plain_data():
-    assert filters.riscv(b"\xef\x00\x00") == b"\xef\x00\x00"
-    plain = bytes(range(64))
-    assert filters.riscv(plain) == plain
 
 
 @pytest.mark.parametrize("name", ["x86", "powerpc", "ia64", "arm", "armthumb", "sparc"])
@@ -116,47 +83,6 @@ def test_bcj2_known_answer_from_7zip():
     from container_pack.core import sevenzip as sz
     entries = {e.name: e.data for e in sz.extract(v.load("7z_bcj2_code.7z"))}
     assert entries["code.bin"] == v.CODE
-
-
-# -- PPMd ------------------------------------------------------------------------------------
-
-
-def test_ppmd_properties():
-    assert ppmd.parse_props(b"\x06\x00\x00\x00\x01") == (6, 1 << 24)
-    for bad in (b"\x06", b"\x01\x00\x00\x10\x00", b"\x41\x00\x00\x10\x00", b"\x06\x00\x01\x00\x00"):
-        with pytest.raises(ParseError):
-            ppmd.parse_props(bad)
-
-
-def test_ppmd_errors():
-    props = b"\x06\x00\x00\x10\x00"
-    with pytest.raises(ParseError, match="range coder header"):
-        ppmd.decode(b"\x01\x00\x00\x00\x00", props, 10, 1 << 20)
-    with pytest.raises(ParseError, match="range coder header"):
-        ppmd.decode(b"\x00\xff\xff\xff\xff", props, 10, 1 << 20)
-    with pytest.raises(ParseError, match="model needs"):
-        ppmd.decode(b"\x00" * 5, props, 10, 1 << 10)
-    with pytest.raises(ParseError):
-        ppmd.decode(b"\x00" * 5, props, 100, 1 << 20)  # runs out of input
-
-
-def test_ppmd_fuzzed_streams_fail_cleanly():
-    from container_pack.core import sevenzip as sz
-    data = v.load("7z_ppmd_o2.7z")
-    parsed = sz._parse(data, Budget(1 << 30), sz._Keys(None))
-    folder = parsed.streams.folders[0]
-    offset, size = parsed.streams.pack_offset(0)
-    packed = data[offset:offset + size]
-    for blob in _mutations(packed, 25):
-        try:
-            ppmd.decode(blob, folder.coders[0].props, 2000, 1 << 20)
-        except ParseError:
-            pass
-
-
-def test_ppmd_large_model_uses_a_memory_map():
-    out = ppmd.decode(bytes(5) + b"\x00" * 64, b"\x04\x00\x00\x00\x02", 3, 1 << 26)  # 32 MiB model
-    assert len(out) == 3
 
 
 # -- AES ---------------------------------------------------------------------------------------
@@ -210,7 +136,7 @@ def test_inflate_errors():
             inflate.inflate(blob, 100, deflate64=False)
     packer = zlib.compressobj(9, zlib.DEFLATED, -15)
     blob = packer.compress(b"abc" * 1000) + packer.flush()
-    for broken in _mutations(blob, 80, 3):
+    for broken in _mutations(blob, 2000, 3):
         try:
             inflate.inflate(broken, 3000, deflate64=False)
         except ParseError:
@@ -287,6 +213,36 @@ def test_lzo_streams():
         lz.lzo1x(bytes([17 + 5]) + b"hello" + b"\x11\x00\x00", 3)
 
 
+def test_lzo_bitstream_version_1_is_refused():
+    # a first byte of 17 followed by a version byte marks LZO-RLE (zram), which SquashFS never writes
+    with pytest.raises(ParseError, match="LZO-RLE"):
+        lz.lzo1x(b"\x11\x01" + bytes([17 + 5]) + b"hello\x11\x00\x00", 10)
+    assert lz.lzo1x(b"\x11\x00\x00", 10) == b""  # the empty stream is just the end marker
+
+
+def _lzo_literal_run(data: bytes) -> bytes:
+    """A run of 19 or more literals after no literals (state 0): 0x00, then zero bytes of 255 each, then the rest."""
+    zeros, rest = divmod(len(data) - 3 - 15, 255)
+    if rest == 0:
+        zeros, rest = zeros - 1, 255
+    return b"\x00" + bytes(zeros) + bytes([rest]) + data
+
+
+def test_lzo_long_runs_and_far_matches():
+    body = bytes(range(256)) + bytes(range(44))
+    # a 300-byte literal run, then a 32-63 match with an extended length (40 bytes) at distance 1
+    stream = _lzo_literal_run(body) + bytes([0x20, 40 - 2 - 31]) + (0 << 2).to_bytes(2, "little")
+    assert lz.lzo1x(stream + b"\x11\x00\x00", 1000) == body + bytes([body[-1]]) * 40
+    # a 16-31 match reaching 16 KiB + 2 bytes back (3 bytes)
+    far = bytes(range(256)) * 65
+    stream = _lzo_literal_run(far) + bytes([0x10 | 0x01]) + (2 << 2).to_bytes(2, "little")
+    assert lz.lzo1x(stream + b"\x11\x00\x00", 20000) == far + far[-16386:][:3]
+    with pytest.raises(ParseError, match="before the start"):
+        lz.lzo1x(bytes([17 + 4]) + b"abcd" + bytes([0x11]) + (8 << 2).to_bytes(2, "little") + b"\x11\x00\x00", 100)
+    with pytest.raises(ParseError, match="truncated"):
+        lz.lzo1x(b"\x00" + bytes(8), 100)  # a literal length whose zero bytes never end
+
+
 #: 4 literals, an M2 match (distance 1, length 3) with one trailing literal, then <M1>, then the end marker.
 def _lzo_m1_stream(m1: bytes) -> bytes:
     return bytes([17 + 4]) + b"abcd" + b"\x41\x00" + b"x" + m1 + b"\x11\x00\x00"
@@ -325,7 +281,7 @@ def test_lzo_and_lz4_through_squashfs_vectors_and_fuzz():
         assert entries["big.txt"] == v.BIG
     image = squashfs._Image(v.load("sq_lzo_big.sqfs"), Budget(1 << 30))
     blob = image.data[96:96 + 2000]
-    for broken in _mutations(blob, 60, 5):
+    for broken in _mutations(blob, 2000, 5):
         try:
             lz.lzo1x(broken, 8192)
         except ParseError:
@@ -370,6 +326,36 @@ def test_pure_zstd_through_squashfs_vectors(monkeypatch):
     assert "pure-Python" in dict(squashfs.info(v.load("sq_zstd.sqfs")))["Compression"]
 
 
+#: Frames libzstd wrote (``tools/make_zstd_vectors.py``) and what they hold.
+ZSTD_VECTORS = {
+    "zstd_big_l19.zst": v.BIG,
+    "zstd_code_l1.zst": v.CODE * 4 + v.RANDOM_BIN + v.TEXT,
+    "zstd_text_fast.zst": v.TEXT + v.BIG[:20000],
+    "zstd_two_frames.zst": v.HELLO + v.TEXT,
+}
+
+
+@pytest.mark.parametrize("name", sorted(ZSTD_VECTORS))
+def test_pure_zstd_decodes_frames_of_the_reference_library(name):
+    """The pure decoder is what Python 3.10-3.13 use, so it is checked against libzstd output on every Python."""
+    expected = ZSTD_VECTORS[name]
+    blob = v.load(name)
+    assert zstd.decompress(blob, len(expected)) == (expected, True)
+    with pytest.raises(OutputOverflow):
+        zstd.decompress(blob, len(expected) - 1)
+    if stdlib_zstd is not None:
+        assert stdlib_zstd.decompress(blob) == expected
+
+
+def test_zstd_content_checksum_is_verified():
+    blob = bytearray(v.load("zstd_code_l1.zst"))
+    blob[-1] ^= 0x01  # the last byte belongs to the XXH64 content checksum
+    with pytest.raises(ParseError, match="checksum mismatch"):
+        zstd.decompress(bytes(blob), 1 << 20)
+    with pytest.raises(ParseError, match="truncated content checksum"):
+        zstd.decompress(bytes(blob[:-2]), 1 << 20)
+
+
 def test_zstd_frames_and_errors():
     raw_block = zstd.MAGIC.to_bytes(4, "little") + bytes([0x20, 5]) + bytes([0x29, 0, 0]) + b"hello"
     assert zstd.decompress(raw_block, 10) == (b"hello", True)
@@ -398,19 +384,71 @@ def test_zstd_fuzzed_frames_fail_cleanly():
             pass
 
 
-# -- LZX / Quantum ---------------------------------------------------------------------------------
+# -- LZX ------------------------------------------------------------------------------------------
 
 
-def test_lzx_and_quantum_reject_bad_windows_and_data():
+def test_lzx_rejects_bad_windows_and_data():
     with pytest.raises(ParseError, match="window"):
         lzx.decompress(b"", 14, 10)
     with pytest.raises(ParseError, match="window"):
-        quantum.decompress(b"", 22, 10)
+        lzx.decompress(b"", 22, 10)
     for blob in (b"", b"\x00", b"\xff" * 40):
         with pytest.raises(ParseError):
             lzx.decompress(blob, 16, 1000)
-    with pytest.raises(ParseError):
-        quantum.decompress(b"\x00\x00", 16, 1000)
+    assert lzx.decompress(b"", 16, 0) == b""
+
+
+LZX_TEXT = v.BIG[:50000]
+
+
+@pytest.mark.parametrize("window, blocks", [
+    (15, None),                                  # one verbatim block over two frames
+    (16, [(2, 50000)]),                          # aligned offsets
+    (17, [(1, 1001), (3, 33333), (2, 15666)]),   # an odd-sized uncompressed block across a frame end
+    (21, [(3, 32768), (1, 17232)]),              # an uncompressed block that fills a frame exactly
+])
+def test_lzx_block_types_round_trip(window, blocks):
+    stream = b.lzx_stream(LZX_TEXT, window, blocks)
+    assert lzx.decompress(stream, window, len(LZX_TEXT)) == LZX_TEXT
+
+
+@pytest.mark.parametrize("translation", [len(v.CODE) * 3, 12000000])
+def test_lzx_e8_translation_round_trip(translation):
+    # matches copy E8 operands between the three copies, so the window must keep the untranslated bytes;
+    # an E8 within the last 10 bytes of the final frame is left as it is
+    data = v.CODE * 3 + bytes(40000) + b"\xe8\x01\x02\x03\x04"
+    stream = b.lzx_stream(data, 16, [(1, 20000), (3, 4001), (2, len(data) - 24001)], translation)
+    assert lzx.decompress(stream, 16, len(data)) == data
+
+
+def test_lzx_structural_errors():
+    cases = [
+        (b.lzx_block_stream([(0, 3, 0)]), 100, "outside the data decoded so far"),  # R0 = 1 before any output
+        (b.lzx_block_stream([97, 98, (3, 5, 0)], size=3), 100, "past the end of its block or frame"),
+        (b.lzx_block_stream([97] + [(3, 257, 0)] * 130, size=40000), 40000, "past the end of its block or frame"),
+        (b.lzx_block_stream([97, (3, 20, 0)], length_lengths=[0] * 249), 100, "length tree does not define"),
+        (b.lzx_block_stream([97, 98], main_lengths=[1] + [0] * 495), 100, "not a complete prefix code"),
+        (b.lzx_block_stream([97, 98, 99, (8, 3, 5)], kind=2, main_lengths=[0] * 97 + [2] * 3 + [0] * 221 + [2]
+                            + [0] * 174), 100, "outside the data decoded so far"),
+    ]
+    for stream, size, message in cases:
+        with pytest.raises(ParseError, match=message):
+            lzx.decompress(stream, 15, size)
+    header = b._LzxWriter()
+    header.put(0, 1)
+    header.put(0, 3)  # block type 0 does not exist
+    header.put(10, 24)
+    header.align()
+    with pytest.raises(ParseError, match="invalid LZX block type 0"):
+        lzx.decompress(bytes(header.out) + bytes(8), 15, 10)
+    for body, message in ((b"", "header is truncated"), (bytes(12) + b"abc", "uncompressed block is truncated")):
+        writer = b._LzxWriter()
+        writer.put(0, 1)
+        writer.put(3, 3)
+        writer.put(10, 24)
+        writer.align(at_least_one=True)
+        with pytest.raises(ParseError, match=message):
+            lzx.decompress(bytes(writer.out) + body, 15, 10)
 
 
 def test_lzx_vectors_fuzz():
@@ -421,23 +459,141 @@ def test_lzx_vectors_fuzz():
     stream = b"".join(block.payload for block in blocks)
     total = sum(block.unpacked for block in blocks)
     assert lzx.decompress(stream, 15, total)[:13] == v.HELLO
-    for broken in _mutations(stream[:3000], 40, 11):
+    for broken in _mutations(stream[:3000], 2000, 11):
         try:
             lzx.decompress(broken, 15, 32768)
         except ParseError:
             pass
 
 
-def test_quantum_fuzz():
-    from container_pack.core import cab
-    data = v.load("mszip_lzx_qtm.cab")
-    parsed = cab.parse(data)
-    folder = next(f for f in parsed.folders if f.method == cab.COMP_QUANTUM)
-    blocks, _notes = cab._read_blocks(data, parsed, folder, None)
-    stream = b"".join(block.payload + b"\xff" for block in blocks)
-    assert quantum.decompress(stream, 18, 59).startswith(b"If you can read this")
-    for broken in _mutations(stream, 60, 13):
+def test_lzx_aligned_and_uncompressed_blocks_fuzz():
+    data = v.CODE + LZX_TEXT[:6000]
+    stream = b.lzx_stream(data, 16, [(2, 3000), (3, 1001), (1, len(data) - 4001)], 1 << 20)
+    assert lzx.decompress(stream, 16, len(data)) == data
+    for broken in _mutations(stream, 2000, 17):
         try:
-            quantum.decompress(broken, 18, 59)
+            out = lzx.decompress(broken, 16, len(data))
         except ParseError:
-            pass
+            continue
+        assert len(out) == len(data)
+
+
+def _zstd_frames():
+    """Zstandard frames cut out of the committed SquashFS vectors (no compressor needed on any Python)."""
+    magic = zstd.MAGIC.to_bytes(4, "little")
+    frames = []
+    for name in ("sq_zstd.sqfs", "sq_zstd_big.sqfs"):
+        data = v.load(name)
+        starts = []
+        position = data.find(magic)
+        while position >= 0:
+            starts.append(position)
+            position = data.find(magic, position + 4)
+        for start, end in zip(starts, starts[1:] + [len(data)]):
+            frames.append(data[start:min(end, start + 8192)])
+    frames += [v.load("zstd_two_frames.zst"), v.load("zstd_code_l1.zst"), v.load("zstd_text_fast.zst")]
+    return frames
+
+
+def test_pure_zstd_fuzzed_frames_fail_cleanly():
+    frames = _zstd_frames()
+    assert frames
+    decoded = 0
+    for frame in frames:
+        try:
+            zstd.decompress(frame, 1 << 20)
+            decoded += 1
+        except ParseError:
+            pass  # a frame cut short by the next block's magic
+    assert decoded
+    rng = random.Random(21)
+    for index in range(2000):
+        for broken in _mutations(frames[index % len(frames)], 1, rng.getrandbits(32)):
+            try:
+                out, complete = zstd.decompress(broken, 1 << 20)
+            except ParseError:
+                continue
+            assert isinstance(out, bytes) and complete is True
+
+
+# -- cancellation: every pure-Python decoder polls, and nothing turns Cancelled into a ParseError ------
+
+
+def _cab_stream(name: str, method: int, trailer: bytes = b""):
+    from container_pack.core import cab
+    data = v.load(name)
+    parsed = cab.parse(data)
+    folder = next(f for f in parsed.folders if f.method == method)
+    blocks, _notes = cab._read_blocks(data, parsed, folder, None)
+    return b"".join(block.payload + trailer for block in blocks), sum(block.unpacked for block in blocks)
+
+
+def _decoders():
+    from container_pack.core import cab
+    from container_pack.core import sevenzip as sz
+    lzx_stream, lzx_total = _cab_stream("cab_lzx15.cab", cab.COMP_LZX)
+    packer = zlib.compressobj(9, zlib.DEFLATED, -15)
+    deflated = packer.compress(b"abc" * 1000) + packer.flush()
+    packer = zlib.compressobj(0, zlib.DEFLATED, -15)  # stored blocks read the same in Deflate64
+    stored = packer.compress(b"abc" * 1000) + packer.flush()
+    zstd_frame = zstd.MAGIC.to_bytes(4, "little") + bytes([0x20, 5]) + bytes([0x29, 0, 0]) + b"hello"
+    lzo_stream = bytes([17 + 5]) + b"hello" + b"\x11\x00\x00"
+    key = bytes(range(32))
+    return {
+        "lzx": lambda: lzx.decompress(lzx_stream, 15, lzx_total),
+        "zstd": lambda: zstd.decompress(zstd_frame, 10),
+        "inflate": lambda: inflate.inflate(deflated, 3000, deflate64=False),
+        "lzo1x": lambda: lz.lzo1x(lzo_stream, 10),
+        "lz4_block": lambda: lz.lz4_block(_lz4_block(b"hello"), 100),
+        "bcj2": lambda: filters.bcj2_decode(b"abc", b"", b"", bytes(5), 3),
+        "aes_cbc": lambda: aes.cbc_decrypt(key, bytes(16), bytes(64)),
+        "aes_ctr": lambda: aes.ctr_xcrypt(key[:16], bytes(16), bytes(64)),
+        "deflate64_wrapper": lambda: decompress.deflate64(stored, 3000, Budget(1 << 20)),
+        "lzo_wrapper": lambda: decompress.lzo(lzo_stream, 10, Budget(1 << 20)),
+        "lz4_wrapper": lambda: decompress.lz4(_lz4_block(b"hello"), 100, Budget(1 << 20)),
+        "zstd_wrapper": lambda: decompress.zstd_frame(zstd_frame, 10, Budget(1 << 20), pure=True),
+    }
+
+
+DECODERS = ("lzx", "zstd", "inflate", "lzo1x", "lz4_block", "bcj2", "aes_cbc", "aes_ctr", "deflate64_wrapper",
+            "lzo_wrapper", "lz4_wrapper", "zstd_wrapper")
+
+
+def test_every_decoder_is_checked_for_cancellation():
+    assert sorted(_decoders()) == sorted(DECODERS)
+
+
+@pytest.mark.parametrize("name", DECODERS)
+def test_decoders_poll_for_cancellation(name):
+    from container_pack.core.errors import Cancelled
+    from container_pack.core.limits import cancellation
+
+    decode = _decoders()[name]
+    decode()  # works when not cancelled
+    with cancellation(lambda: True):
+        with pytest.raises(Cancelled) as caught:
+            decode()
+    assert type(caught.value) is Cancelled  # not re-wrapped into a plain ParseError
+
+
+def test_long_decodes_poll_more_than_once():
+    from container_pack.core.errors import Cancelled
+    from container_pack.core.limits import cancellation
+
+    calls = []
+
+    def check():
+        calls.append(1)
+        return len(calls) > 2
+
+    from container_pack.core import cab
+    stream, total = _cab_stream("cab_lzx15.cab", cab.COMP_LZX)
+    with cancellation(check):
+        with pytest.raises(Cancelled):
+            lzx.decompress(stream, 15, total)  # polled once per 32 KiB frame (four frames)
+    with cancellation(lambda: False):
+        assert len(lzx.decompress(stream, 15, total)) == total
+    calls.clear()
+    with cancellation(check):
+        with pytest.raises(Cancelled):
+            aes.ctr_xcrypt(bytes(16), bytes(16), bytes(4 << 16))  # polled every 4096 blocks

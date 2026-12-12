@@ -1,7 +1,7 @@
 """UF2 (USB Flashing Format) firmware images.
 
-Reference: https://github.com/microsoft/uf2 (README "File format").  A UF2
-file is a sequence of 512-byte blocks; each carries up to 476 payload bytes
+Written from the UF2 specification (the README of Microsoft's UF2 project,
+https://github.com/microsoft/uf2, "File format").  A UF2 file is a sequence of 512-byte blocks; each carries up to 476 payload bytes
 destined for ``targetAddr``.  Blocks are grouped by family ID (flag
 ``0x2000``) and reassembled by target address into contiguous images; holes
 of up to :data:`MAX_GAP` bytes are zero-filled (as ``uf2conv.py`` does),
@@ -25,7 +25,7 @@ from types import MappingProxyType
 from typing import Dict, List, Optional, Sequence, Tuple
 
 from .errors import ParseError
-from .limits import DEFAULT_MAX_DECOMP, Budget, Collector, entry_cap, size_text
+from .limits import DEFAULT_MAX_DECOMP, Budget, Collector, check_cancelled, entry_cap, size_text
 from .model import Entry
 from .names import printable
 from .reader import as_bytes
@@ -50,7 +50,37 @@ FLAG_EXTENSION_TAGS = 0x00008000
 #: Holes up to this many bytes between blocks of one family are zero-filled.
 MAX_GAP = 1 << 20
 
-#: Family IDs from Microsoft's uf2families.json (microsoft/uf2, utils/uf2families.json), used to label entries.
+# The family IDs and names below are the data of utils/uf2families.json of the
+# UF2 project (names upper-cased), used to label entries; it is distributed
+# under this notice:
+#
+#   Microsoft UF2
+#
+#   The MIT License (MIT)
+#
+#   Copyright (c) Microsoft Corporation
+#
+#   All rights reserved.
+#
+#   Permission is hereby granted, free of charge, to any person obtaining a copy
+#   of this software and associated documentation files (the "Software"), to deal
+#   in the Software without restriction, including without limitation the rights
+#   to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+#   copies of the Software, and to permit persons to whom the Software is
+#   furnished to do so, subject to the following conditions:
+#
+#   The above copyright notice and this permission notice shall be included in all
+#   copies or substantial portions of the Software.
+#
+#   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+#   IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+#   FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+#   AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+#   LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+#   OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+#   SOFTWARE.
+
+#: Family IDs of the UF2 project's uf2families.json (see the notice above), used to label entries.
 FAMILIES = MappingProxyType({
     0x00FF6919: "STM32L4",
     0x04240BDF: "STM32L5",
@@ -257,7 +287,8 @@ def _numbering_notes(group: Sequence[Block]) -> List[str]:
     numbers = [block.block_no for block in group]
     unique = set(numbers)
     notes = []
-    missing = sum(1 for number in range(min(total, 1 << 20)) if number not in unique)
+    bound = min(total, 1 << 20)  # numbers below the bound that no block carries
+    missing = bound - sum(1 for number in unique if number < bound)
     if missing:
         notes.append(f"{missing} of {total} numbered blocks missing")
     repeated = len(numbers) - len(unique)
@@ -284,18 +315,34 @@ def _family_text(family: Optional[int]) -> str:
 
 
 def _md5_notes(members: Sequence[Block], start: int, image: bytearray) -> List[str]:
-    checked = bad = 0
+    """Check the MD5 ranges that lie inside the image, hashing at most about twice the image.
+
+    A valid file's ranges are each block's own payload or page, so they cover
+    the image about once; ranges that would cover it again and again (many
+    blocks claiming the whole region) are counted but not hashed.
+    """
+    checked = bad = hashed = skipped = 0
+    cap = 2 * len(image) + (1 << 20)
     ranges = {block.md5 for block in members if block.md5 is not None}
-    for address, length, digest in sorted(ranges):
-        offset = address - start
-        if offset < 0 or offset + length > len(image):
-            continue
-        checked += 1
-        if hashlib.md5(image[offset:offset + length]).digest() != digest:
-            bad += 1
-    if not checked:
-        return []
-    return [f"MD5 mismatch in {bad} of {checked} ranges" if bad else f"MD5 verified ({checked} ranges)"]
+    with memoryview(image) as view:
+        for address, length, digest in sorted(ranges):
+            offset = address - start
+            if offset < 0 or offset + length > len(image):
+                continue
+            if hashed + length > cap:
+                skipped += 1
+                continue
+            check_cancelled()
+            hashed += length
+            checked += 1
+            if hashlib.md5(view[offset:offset + length]).digest() != digest:
+                bad += 1
+    notes: List[str] = []
+    if checked:
+        notes.append(f"MD5 mismatch in {bad} of {checked} ranges" if bad else f"MD5 verified ({checked} ranges)")
+    if skipped:
+        notes.append(f"MD5 of {skipped} further ranges not checked (they cover the image repeatedly)")
+    return notes
 
 
 def _flash_entries(sink: Collector, family: Optional[int], group: Sequence[Block]) -> None:

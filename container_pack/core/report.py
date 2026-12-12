@@ -17,6 +17,8 @@ __all__ = ["MAX_ROWS", "md_escape", "render", "summary", "describe_entry", "huma
 
 #: Rows shown in a report before the remainder is summarised.
 MAX_ROWS = 2000
+#: 1970-01-01 UTC: times are computed from it, which works for any year on every OS.
+_EPOCH = datetime.datetime(1970, 1, 1, tzinfo=datetime.timezone.utc)
 
 _MD_ESCAPE = MappingProxyType({
     "\\": "\\\\", "`": "\\`", "*": "\\*", "_": "\\_", "[": "\\[", "]": "\\]", "|": "\\|",
@@ -42,14 +44,28 @@ def size_cell(entry: Entry) -> str:
     return f"({entry.declared_size})" if entry.declared_size is not None else "-"
 
 
+def _clock(moment: datetime.datetime) -> str:
+    """``YYYY-MM-DD HH:MM:SS`` (formatted by hand: ``strftime`` years are platform-dependent)."""
+    return (f"{moment.year:04d}-{moment.month:02d}-{moment.day:02d} "
+            f"{moment.hour:02d}:{moment.minute:02d}:{moment.second:02d}")
+
+
 def modified_text(mtime: Optional[float]) -> str:
-    """A modification time in the analysing machine's local time (``""`` when unknown)."""
+    """A modification time in the analysing machine's local time (``""`` when unknown).
+
+    A time the platform cannot convert to local time (before 1970 or after
+    3000 on Windows) is shown in UTC, with a `` UTC`` suffix.
+    """
     if mtime is None:
         return ""
     try:
-        return datetime.datetime.fromtimestamp(mtime).strftime("%Y-%m-%d %H:%M:%S")
-    except (OverflowError, OSError, ValueError):
+        utc = _EPOCH + datetime.timedelta(seconds=mtime)
+    except (OverflowError, ValueError):
         return ""
+    try:
+        return _clock(utc.astimezone())
+    except (OverflowError, OSError, ValueError):
+        return _clock(utc) + " UTC"
 
 
 def describe_entry(entry: Entry) -> str:

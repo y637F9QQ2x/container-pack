@@ -11,10 +11,61 @@ import struct
 from typing import Optional, Tuple, Union
 
 from .errors import ParseError
+from .limits import check_cancelled
 
-__all__ = ["ByteReader", "BytesLike", "as_bytes", "check_span", "take", "unpack_at"]
+__all__ = ["ByteReader", "BytesLike", "as_bytes", "check_span", "take", "unpack_at", "find", "rfind", "FIND_WINDOW"]
 
 BytesLike = Union[bytes, bytearray, memoryview]
+
+#: Start positions covered by one C-level search in :func:`find` / :func:`rfind` (keeps each GIL hold short).
+FIND_WINDOW = 1 << 20
+
+
+def _bounds(total: int, start: int, end: Optional[int]) -> Tuple[int, int]:
+    """*start* and *end* normalised the way slicing (and ``bytes.find``) does."""
+    if end is None or end > total:
+        end = total
+    elif end < 0:
+        end = max(0, end + total)
+    if start < 0:
+        start = max(0, start + total)
+    return start, end
+
+
+def find(data: bytes, needle: bytes, start: int = 0, end: Optional[int] = None) -> int:
+    """``data.find(needle, start, end)``, searched window by window with cancellation polls in between.
+
+    Each search covers :data:`FIND_WINDOW` start positions and reaches
+    ``len(needle) - 1`` bytes past them (the longest match minus one), so the
+    result is exactly that of one search over the whole range.
+    """
+    start, end = _bounds(len(data), start, end)
+    if not needle:
+        return data.find(needle, start, end)
+    reach = len(needle) - 1
+    while True:
+        stop = min(end, start + FIND_WINDOW)
+        hit = data.find(needle, start, min(end, stop + reach))
+        if hit >= 0 or stop >= end:
+            return hit
+        start = stop
+        check_cancelled()
+
+
+def rfind(data: bytes, needle: bytes, start: int = 0, end: Optional[int] = None) -> int:
+    """``data.rfind(needle, start, end)``, searched window by window from the end, with cancellation polls."""
+    start, end = _bounds(len(data), start, end)
+    reach = len(needle) - 1
+    top = end - reach  # one past the highest start position a match can have
+    if not needle or top <= start:
+        return data.rfind(needle, start, end)
+    while True:
+        low = max(start, top - FIND_WINDOW)
+        hit = data.rfind(needle, low, min(end, top + reach))
+        if hit >= 0 or low <= start:
+            return hit
+        top = low
+        check_cancelled()
 
 
 def as_bytes(data: object) -> bytes:

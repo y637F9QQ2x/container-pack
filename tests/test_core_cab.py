@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import hashlib
 import random
 import struct
 import zlib
@@ -160,11 +159,11 @@ def test_truncated_and_split_data_blocks():
 
 def test_unsupported_and_corrupt_compression_types():
     data = bytearray(b.cab_image([(0, [("q", b"q")])]))
-    struct.pack_into("<H", data, 36 + 6, cab.COMP_QUANTUM | (16 << 8))
-    (entry,) = cab.extract(bytes(data))  # Quantum has no integrity check: garbage decodes to garbage
-    assert entry.ok and entry.size == 1
-    struct.pack_into("<H", data, 36 + 6, cab.COMP_QUANTUM | (9 << 8))
-    assert "invalid Quantum window size 2^9" in cab.extract(bytes(data))[0].error
+    for window in (16, 9):  # Quantum is listed, never decoded (it has no public specification)
+        struct.pack_into("<H", data, 36 + 6, cab.COMP_QUANTUM | (window << 8))
+        (entry,) = cab.extract(bytes(data))
+        assert not entry.ok and entry.error == "Quantum compression is not supported" and entry.declared_size == 1
+    assert dict(cab.info(bytes(data)))["Compression"] == "Quantum"
     struct.pack_into("<H", data, 36 + 6, cab.COMP_LZX | (9 << 8))
     assert "invalid LZX window size 2^9" in cab.extract(bytes(data))[0].error
     struct.pack_into("<H", data, 36 + 6, 0x000F)
@@ -181,34 +180,26 @@ def test_makecab_lzx_windows_and_multiple_frames(name):
     assert folder.method == cab.COMP_LZX and folder.num_blocks >= 4
 
 
-def test_libmspack_quantum_lzx_and_mszip_folders():
-    entries = {e.name: e for e in cab.extract(v.load("mszip_lzx_qtm.cab"))}
-    assert entries["qtm.txt"].data == b"If you can read this, the Quantum decompressor is working!\n"
-    assert entries["mszip.txt"].data.startswith(b"If you can read this") and len(entries["lzx.txt"].data) == 187
-    assert entries["qtm.txt"].mtime is not None
-    assert dict(cab.info(v.load("mszip_lzx_qtm.cab")))["Compression"] == "LZX, MSZIP, Quantum"
-
-
-QUANTUM_HASHES = {
-    "src/code.c": (80000, "a63d2f7e7ab549c158d6330dc4ec0beceddb4ee80343a8b6a9c2644d53e52013"),
-    "data/skew.txt": (30000, "fcd0bec76ea9e8c1f7569977aea2e6a2a59f265bde1eba2a29c710da84d1d00d"),
-    "data/noise.bin": (4000, "d653661c0a4fa0505769a5787e62c6f6d6714dbe89648bd6129357212114892a"),
-}
-
-
-@pytest.mark.parametrize("name, window", [("cab_quantum16.cab", 16), ("cab_quantum21.cab", 21)])
-def test_multi_frame_quantum_folders_match_microsoft_and_libmspack(name, window):
-    data = v.load(name)
+def test_lzx_mszip_stored_and_quantum_folders_in_one_cabinet():
+    text, code = v.BIG[:40000], v.CODE
+    data = b.cab_image([
+        (cab.COMP_MSZIP, [("mszip.txt", v.TEXT)]),
+        (cab.COMP_LZX | (16 << 8), [("lzx/big.txt", text), ("lzx/code.bin", code)]),
+        (cab.COMP_NONE, [("stored.bin", v.RANDOM_BIN)]),
+        (cab.COMP_QUANTUM | (16 << 8), [("qtm.txt", b"never decoded")]),
+    ], lzx_blocks=[(1, 30000), (3, 4001), (2, len(text) + len(code) - 34001)], lzx_translation=12000000)
     entries = {e.name: e for e in cab.extract(data)}
-    assert {n: (len(e.data), hashlib.sha256(e.data).hexdigest()) for n, e in entries.items()} == QUANTUM_HASHES
-    assert all(e.offset is None and not e.error and not e.note for e in entries.values())
-    assert dict(cab.info(data))["Compression"] == "Quantum"
-    folder = cab.parse(data).folders[0]
-    assert folder.compression == 2 | window << 8 and folder.num_blocks == 4  # 114000 bytes: 4 frames
+    assert entries["mszip.txt"].data == v.TEXT and entries["stored.bin"].data == v.RANDOM_BIN
+    assert entries["lzx/big.txt"].data == text and entries["lzx/code.bin"].data == code
+    assert entries["lzx/big.txt"].offset is None and entries["stored.bin"].offset is not None
+    assert entries["qtm.txt"].error == "Quantum compression is not supported"
+    assert dict(cab.info(data))["Compression"] == "LZX, MSZIP, Quantum, none"
+    folder = cab.parse(data).folders[1]
+    assert folder.method == cab.COMP_LZX and folder.num_blocks == 2  # 43344 bytes: two 32 KiB frames
 
 
-@pytest.mark.parametrize("window", [10, 12, 15, 18, 21])
-def test_quantum_round_trips_through_the_test_encoder(window):
+@pytest.mark.parametrize("window", [15, 18, 21])
+def test_lzx_folders_round_trip_through_the_test_encoder(window):
     rng = random.Random(window)
     lines = v.CODE.splitlines(keepends=True)
     files = [
@@ -217,12 +208,14 @@ def test_quantum_round_trips_through_the_test_encoder(window):
         ("noise", rng.randbytes(9000)),
         ("tiny", b"q"),
     ]
-    entries = {e.name: e.data for e in cab.extract(b.cab_image([(2 | window << 8, files)]))}
+    total = sum(len(body) for _name, body in files)
+    blocks = [(2, 50000), (3, 9001), (1, total - 59001)]
+    entries = {e.name: e.data for e in cab.extract(b.cab_image([(3 | window << 8, files)], lzx_blocks=blocks))}
     assert entries == dict(files)
 
 
-def test_damaged_quantum_frame_is_noted_or_rejected():
-    image = bytearray(v.load("cab_quantum16.cab"))
+def test_damaged_lzx_frame_is_noted_or_rejected():
+    image = bytearray(v.load("cab_lzx15.cab"))
     start = cab.parse(bytes(image)).folders[0].data_offset
     payload_length = struct.unpack_from("<H", image, start + 4)[0]
     image[start + 8 + payload_length // 2] ^= 0x55  # inside the first frame
@@ -230,7 +223,7 @@ def test_damaged_quantum_frame_is_noted_or_rejected():
     assert all("checksum mismatch in data block 0" in e.note or e.error for e in entries)
 
 
-def test_lzx_and_quantum_count_against_the_limit():
+def test_lzx_counts_against_the_limit():
     with pytest.raises(LimitError):
         cab.extract(v.load("cab_lzx21.cab"), max_decomp=50_000)
 

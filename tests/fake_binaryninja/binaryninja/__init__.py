@@ -168,6 +168,8 @@ class Settings:
         return True
 
     def register_setting(self, key: str, properties: str) -> bool:
+        if key in Settings.schema:
+            return False  # like Binary Ninja 6.0: a key that is already registered is refused without an error
         try:
             props = json.loads(properties)
         except ValueError:
@@ -178,7 +180,20 @@ class Settings:
             Settings.rejected.append((key, problem))
             return False
         Settings.schema[key] = props
+        if Settings.honour_aliases:
+            self._move_aliases(key, props.get("aliases", []))
         return True
+
+    #: False models a core that ignores the "aliases" property (only the plugin's own migration runs).
+    honour_aliases = True
+
+    @staticmethod
+    def _move_aliases(key: str, aliases: List[str]) -> None:
+        """Like the real core (checked with 6.0.10905 for anti-analysis-seeker): registering a setting moves a
+        value saved under one of its "aliases" (deprecated keys) to the new key, replacing any value there."""
+        for alias in aliases:
+            if alias in Settings.values:
+                Settings.values[key] = Settings.values.pop(alias)
 
     @staticmethod
     def _validate(key: str, props: Any) -> Optional[str]:
@@ -252,6 +267,10 @@ class Settings:
         Settings.values[key] = value
         return True
 
+    def serialize_settings(self, resource: Any = None, scope: Any = SettingsScope.SettingsAutoScope) -> str:
+        """The stored values (the user's settings file), registered keys or not, as flat JSON."""
+        return json.dumps(Settings.values)
+
     def set_bool(self, key: str, value: bool, resource: Any = None,
                  scope: Any = SettingsScope.SettingsAutoScope) -> bool:
         return self._set(key, bool(value))
@@ -274,6 +293,7 @@ class Settings:
         cls.schema = {}
         cls.values = {}
         cls.rejected = []
+        cls.honour_aliases = True
 
 
 # ---------------------------------------------------------------------------
@@ -437,6 +457,15 @@ def show_message_box(title: str, text: str, buttons: Any = MessageBoxButtonSet.O
 def execute_on_main_thread_and_wait(func: Callable[[], Any]) -> None:
     """The tests have no UI thread: run the callable directly."""
     func()
+
+
+#: What :func:`core_ui_enabled` answers (tests set it to ``False`` to model a headless process).
+UI_ENABLED = True
+
+
+def core_ui_enabled() -> bool:
+    """True when the user interface is loaded (``UI_ENABLED``; reset to ``True`` between tests)."""
+    return UI_ENABLED
 
 
 def show_markdown_report(title: str, contents: str, plaintext: str = "") -> None:
@@ -752,6 +781,8 @@ FakeBinaryView = BinaryView
 
 def _reset() -> None:
     """Forget everything recorded so far (registrations, settings, logs, prompts)."""
+    global UI_ENABLED
+    UI_ENABLED = True
     LOG.clear()
     RESPONSES.clear()
     PROMPTS.clear()

@@ -3,6 +3,7 @@ from __future__ import annotations
 import lzma
 import random
 import struct
+import time
 import zlib
 
 import pytest
@@ -58,10 +59,20 @@ def test_7zip_copy_offsets_point_into_the_archive():
             assert data[entry.offset:entry.offset + entry.size] == entry.data
 
 
-@pytest.mark.parametrize("name", ["7z_bcj2.7z", "7z_ppmd.7z"])
-def test_7zip_bcj2_and_ppmd_archives(name):
-    entries = sz.extract(v.load(name))
+def test_7zip_bcj2_archive():
+    entries = sz.extract(v.load("7z_bcj2.7z"))
     assert {e.name: e.data for e in entries} == v.SOURCE_FILES and all(e.ok and e.note == "" for e in entries)
+
+
+@pytest.mark.parametrize("name, method", [("7z_ppmd.7z", "PPMd"), ("7z_arm64.7z", "ARM64"), ("7z_riscv.7z", "RISCV")])
+def test_7zip_methods_without_a_public_specification_are_listed_not_decoded(name, method):
+    data = v.load(name)
+    entries = {e.name: e for e in sz.extract(data)}
+    assert entries["empty.dat"].ok
+    unreadable = [e for e in entries.values() if not e.ok]
+    assert unreadable and all(f"method {method} is not supported" in e.error for e in unreadable)
+    assert all(e.declared_size is not None for e in unreadable)
+    assert method in dict(sz.info(data))["Coders"]
 
 
 def test_7zip_aes_needs_the_password():
@@ -396,6 +407,122 @@ def test_substream_crcs_mix_folder_and_stream_digests():
     entries = sz.extract(_with_header(header, first + second))
     assert [(e.name, e.data, e.note) for e in entries] == [
         ("a", b"hello", ""), ("b", b"abc", ""), ("c", b"def", "CRC32 mismatch")]
+
+
+def _encoded_header(inner: bytes) -> bytes:
+    """An archive whose (LZMA-compressed) encoded header decodes to *inner*."""
+    packed = lzma.compress(inner, format=lzma.FORMAT_RAW, filters=[{"id": lzma.FILTER_LZMA1, "dict_size": 1 << 16,
+                                                                    "lc": 3, "lp": 0, "pb": 2}])
+    props = bytes([(2 * 5 + 0) * 9 + 3]) + struct.pack("<I", 1 << 16)
+    header = (b"\x17\x06" + b.sz_number(0) + b.sz_number(1) + b"\x09" + b.sz_number(len(packed)) + b"\x00"
+              + b"\x07\x0b" + b.sz_number(1) + b"\x00" + b.sz_number(1) + bytes([0x23, 0x03, 0x01, 0x01, 0x05])
+              + props + b"\x0c" + b.sz_number(len(inner)) + b"\x00\x00")
+    return _with_header(header, packed)
+
+
+def test_folder_and_packed_stream_tables_are_bounded():
+    import tracemalloc
+
+    # a few-KB archive whose encoded header claims 1.5 million one-coder folders (2 bytes each): more than
+    # the entry limit, though the decoded header could hold them
+    inner = b"\x01\x04\x07\x0b" + b.sz_number(1_500_000) + b"\x00" + b"\x01\x00" * 2_000_000
+    data = _encoded_header(inner)
+    assert len(data) < 64 << 10
+    tracemalloc.start()
+    try:
+        started = time.monotonic()
+        with pytest.raises(ParseError, match="folders 1500000 exceeds the limit of 1000000"):
+            sz.extract(data)
+        with pytest.raises(ParseError, match="folders 1500000 exceeds the limit of 1000000"):
+            sz.info(data)
+        _current, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert peak < 64 << 20 and time.monotonic() - started < 60
+    # a folder needs at least two header bytes, a packed stream one (counted from the count itself)
+    with pytest.raises(ParseError, match="folders 60 exceeds the limit of 5"):
+        sz.extract(_with_header(b"\x01\x04\x07\x0b" + b.sz_number(60) + b"\x00" + b"\x01\x00" * 4))
+    with pytest.raises(ParseError, match="packed streams 9 exceeds the limit of 4"):
+        sz.extract(_with_header(b"\x01\x04\x06\x00" + b.sz_number(9) + b"\x09\x01\x01"))
+
+
+def test_header_tables_poll_for_cancellation():
+    from container_pack.core.errors import Cancelled
+    from container_pack.core.limits import cancellation
+
+    calls = []
+
+    def check():
+        calls.append(1)
+        return len(calls) > 3
+
+    header = b"\x01\x04\x07\x0b" + b.sz_number(100_000) + b"\x00" + b"\x01\x00" * 100_000 + b"\x0c"
+    with cancellation(check):
+        with pytest.raises(Cancelled):
+            sz.extract(_with_header(header))
+    assert len(calls) == 4  # polled every 4096 folders, not only once
+    with cancellation(lambda: True):
+        with pytest.raises(Cancelled):
+            sz.extract(_with_header(b"\x01\x04\x06\x00" + b.sz_number(3) + b"\x09\x01\x01\x01\x00\x00"))
+
+
+def _reference_pack_streams(streams, folder_index):
+    """The original per-call computation of pack_streams (prefix sums recomputed every time)."""
+    from itertools import accumulate
+
+    first = sum(len(f.packed) for f in streams.folders[:folder_index])
+    count = len(streams.folders[folder_index].packed)
+    if first + count > len(streams.pack_sizes):
+        raise ParseError(f"folder {folder_index} has no packed stream")
+    starts = [0] + list(accumulate(streams.pack_sizes[:first + count]))
+    base = sz.SIGNATURE_HEADER_SIZE + streams.pack_pos
+    return [(base + starts[first + k], streams.pack_sizes[first + k],
+             streams.pack_crcs[first + k] if first + k < len(streams.pack_crcs) else None) for k in range(count)]
+
+
+@pytest.mark.parametrize("name", ["7z_copy.7z", "7z_lzma2_nonsolid.7z", "7z_bcj2.7z", "7z_lzma2.7z"])
+def test_pack_streams_match_the_reference(name):
+    data = v.load(name)
+    streams = sz._parse(data, sz.Budget(1 << 30), sz._Keys(None)).streams
+    for index in range(len(streams.folders)):
+        assert streams.pack_streams(index) == _reference_pack_streams(streams, index)
+
+
+def test_pack_streams_reports_a_folder_without_its_stream():
+    streams = sz._Streams(pack_sizes=[5], folders=[sz._Folder([], [], [0]), sz._Folder([], [], [0])])
+    assert streams.pack_streams(0) == [(sz.SIGNATURE_HEADER_SIZE, 5, None)]
+    with pytest.raises(ParseError, match="folder 1 has no packed stream"):
+        streams.pack_streams(1)
+
+
+def test_many_non_solid_folders_extract_in_linear_time():
+    files = [(f"f{i:05d}", bytes([i & 0xFF])) for i in range(50_000)]
+    data = b.sevenzip_image(files, method="copy", solid=False, attributes=False)
+    started = time.monotonic()
+    entries = sz.extract(data)
+    assert time.monotonic() - started < 60  # quadratic prefix sums took over ten minutes
+    assert len(entries) == 50_000 and entries[-1].data == bytes([49_999 & 0xFF])
+    assert data[entries[123].offset:entries[123].offset + 1] == bytes([123])
+
+
+def test_info_honours_the_extraction_limit(monkeypatch):
+    from container_pack.core import registry
+
+    data = b.sevenzip_image(FILES, method="lzma2", encode_header=True)
+    seen = []
+    real = sz.read_archive
+
+    def recording(data_, max_decomp=sz.DEFAULT_MAX_DECOMP, *, password=None):
+        seen.append(max_decomp)
+        return real(data_, max_decomp, password=password)
+
+    monkeypatch.setattr(sz, "read_archive", recording)
+    analysis = registry.analyze(data, max_decomp=123_456)
+    assert seen == [123_456] and dict(analysis.info)["Encoded header"] == "yes"
+    seen.clear()
+    small = registry.analyze(data, max_decomp=100, tolerant=True)  # the header alone needs more
+    assert seen == [100] and small.info == () and small.limit_hit
+    assert registry.get("7z").info_accepts_limit and not registry.get("cab").info_accepts_limit
 
 
 def test_odd_length_names_are_rejected():

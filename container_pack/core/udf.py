@@ -27,14 +27,16 @@ Sector sizes of 2048, 512, 1024 and 4096 bytes are recognised.
 
 from __future__ import annotations
 
+import bisect
 import datetime
 import struct
 from dataclasses import dataclass, field
+from itertools import accumulate
 from types import MappingProxyType
 from typing import Dict, List, Optional, Set, Tuple
 
 from .errors import LimitError, ParseError
-from .limits import MAX_DEPTH, Budget, Collector
+from .limits import MAX_DEPTH, MAX_ENTRIES, Budget, Collector, check_cancelled
 from .names import join, printable
 
 __all__ = ["detect", "parse", "Volume", "extract_into", "count_files", "BLOCK_SIZES"]
@@ -88,9 +90,9 @@ def _timestamp(raw: bytes) -> Optional[float]:
     try:
         stamp = datetime.datetime(year, month, day, hour, minute, second,
                                   min(999999, centi * 10000 + hundred * 100 + micro), datetime.timezone.utc)
-    except ValueError:
+        return (stamp - datetime.timedelta(minutes=offset)).timestamp()
+    except (ValueError, OverflowError):  # out-of-range fields, or a zone pushing year 1 / 9999 out of range
         return None
-    return (stamp - datetime.timedelta(minutes=offset)).timestamp()
 
 
 def _mode(permissions: int) -> int:
@@ -183,7 +185,9 @@ class _Reader:
         self.volume = volume
         self.budget = budget
         self.bs = volume.block_size
+        # per metadata partition: the metadata file's extents, and (those extents, the position each starts at)
         self._meta_extents: Dict[int, List[Tuple[int, int, int]]] = {}
+        self._meta_starts: Dict[int, Tuple[List[Tuple[int, int, int]], List[int]]] = {}
 
     # -- addressing ---------------------------------------------------------
 
@@ -216,14 +220,21 @@ class _Reader:
             node = self.node(physical, part.metadata_file)
             extents = node.extents
             self._meta_extents[ref] = extents
+        cached = self._meta_starts.get(ref)
+        if cached is None or cached[0] is not extents:
+            cached = (extents, list(accumulate((length for _offset, length, _kind in extents), initial=0))[:-1])
+            self._meta_starts[ref] = cached
+        starts = cached[1]
         wanted = block * self.bs
-        position = 0
-        for offset, length, _kind in extents:
-            if position <= wanted < position + length:
+        # extent lengths are never 0, so the starts increase strictly: a binary search finds the extent
+        index = bisect.bisect_right(starts, wanted) - 1
+        if index >= 0:
+            offset, length, _kind = extents[index]
+            position = starts[index]
+            if wanted < position + length:
                 if offset < 0:
                     raise ParseError("UDF: metadata block lies in an unrecorded extent")
                 return offset + wanted - position
-            position += length
         raise ParseError(f"UDF: metadata block {block} lies outside the metadata file")
 
     def tagged(self, offset: int, length: int, what: str) -> bytes:
@@ -308,6 +319,8 @@ class _Reader:
             raw = self.tagged(offset, max(24, min(length, self.bs)), "allocation extent descriptor")
             if struct.unpack_from("<H", raw)[0] != TAG_AED:
                 raise ParseError("UDF: broken allocation extent chain")
+            if len(raw) < 24:
+                raise ParseError("UDF: truncated allocation extent descriptor")
             used = struct.unpack_from("<I", raw, 20)[0]
             area = raw[24:24 + used]
             partition_ref = ref
@@ -514,6 +527,8 @@ def parse(data: bytes) -> Volume:
     fsd = reader.tagged(reader.physical(fsd_ref, fsd_block), 512, "file set descriptor")
     if struct.unpack_from("<H", fsd)[0] != TAG_FSD:
         raise ParseError("UDF: the logical volume does not point at a file set descriptor")
+    if len(fsd) < 410:
+        raise ParseError("UDF: truncated file set descriptor")
     root_block, root_ref = struct.unpack_from("<IH", fsd, 404)
     volume.root = (root_ref, root_block)
     revision_field = struct.unpack_from("<H", lvd, 240)[0]  # domain identifier suffix: UDF revision
@@ -541,7 +556,9 @@ def extract_into(data: bytes, volume: Volume, sink: Collector, prefix: str = "",
     files = 0
     visited = {root.location}
     stack: List[Tuple[_Node, str, int]] = [(root, prefix, 0)]
-    while stack:
+    processed = 0  # identifiers handled: a valid tree has one per file or directory
+    stopped = False
+    while stack and not stopped:
         directory, path, depth = stack.pop()
         try:
             children = reader.listing(directory)
@@ -552,8 +569,19 @@ def extract_into(data: bytes, volume: Volume, sink: Collector, prefix: str = "",
             continue
         subdirs = []
         for name, characteristics, ref, block in children:
+            processed += 1
+            if not processed & 0xFFF:
+                check_cancelled()
+            if processed > 4 * MAX_ENTRIES:
+                sink.fail(prefix + "/", "directory listings repeat entries more than a valid image can; "
+                          "the walk stopped")
+                stopped = True
+                break
             full = join(path, name or "_")
             try:
+                # a directory already walked is skipped before its entry is parsed again (it parses the same)
+                if characteristics & FID_DIRECTORY and reader.physical(ref, block) in visited:
+                    continue
                 node = reader.node(ref, block)
                 if node.file_type == FT_DIRECTORY or characteristics & FID_DIRECTORY:
                     if node.location in visited:

@@ -5,14 +5,15 @@ Reference: [MS-CAB] "Cabinet File Format".  ``CFHEADER`` is followed by
 ``CFDATA`` blocks.  A folder's blocks are concatenated into one uncompressed
 stream that the folder's files slice by ``uoffFolderStart``/``cbFile``.
 
-Supported compression: none, MSZIP, Quantum and LZX.  An MSZIP block is
-``CK`` followed by a raw deflate stream that may refer back into the previous
+Supported compression: none, MSZIP and LZX.  An MSZIP block is ``CK``
+followed by a raw deflate stream that may refer back into the previous
 32 KiB of output, so each block is inflated with that history as preset
-dictionary.  A Quantum or LZX folder is one continuous stream across its
-blocks (:mod:`.quantum`, :mod:`.lzx`).  Data-block checksums are verified
-(libmspack's algorithm) and mismatches noted.  File dates, times and
-attributes are reported in the notes.  Files continued from or into another
-cabinet of a spanning set are reported as errors.
+dictionary.  An LZX folder is one continuous stream across its blocks
+(:mod:`.lzx`).  Quantum folders are listed but not decoded: Quantum has no
+public specification.  Data-block checksums (``CSUMCompute`` of [MS-CAB])
+are verified and mismatches noted.  File dates, times and attributes are
+reported in the notes.  Files continued from or into another cabinet of a
+spanning set are reported as errors.
 """
 
 from __future__ import annotations
@@ -23,7 +24,7 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Dict, List, Optional, Tuple
 
-from . import lzx, quantum
+from . import lzx
 from .decompress import inflate
 from .errors import LimitError, ParseError
 from .limits import DEFAULT_MAX_DECOMP, Budget, Collector, entry_cap
@@ -48,8 +49,6 @@ ATTR_EXEC = 0x40
 ATTR_NAME_IS_UTF = 0x80
 _ATTRIBUTE_NAMES = ((ATTR_READONLY, "read-only"), (ATTR_HIDDEN, "hidden"), (ATTR_SYSTEM, "system"),
                     (ATTR_EXEC, "executable"))
-#: libmspack appends this byte after every Quantum block so the decoder can re-align.
-QUANTUM_TRAILER = bytes([0xFF])
 
 COMP_NONE = 0
 COMP_MSZIP = 1
@@ -67,17 +66,19 @@ MAX_STRING = 255
 
 
 def checksum(data: bytes, seed: int = 0) -> int:
-    """The CFDATA checksum (``CSUMCompute`` in [MS-CAB], as implemented by libmspack)."""
-    words = len(data) // 4
-    value = seed
-    if words:
-        for word in struct.unpack_from(f"<{words}I", data):
-            value ^= word
-    tail = data[words * 4:]
-    rest = 0
-    for byte in tail:  # remaining bytes are folded most-significant first
-        rest = (rest << 8) | byte
-    return (value ^ rest) & 0xFFFFFFFF
+    """``CSUMCompute`` of [MS-CAB]: *seed* XORed with every little-endian 32-bit word of *data*.
+
+    The 1-3 bytes left after the last whole word are combined first byte
+    highest (``b0 << 16 | b1 << 8 | b2`` for three bytes) and XORed in too.
+    A ``CFDATA`` checksum is this over the data with seed 0, then over the
+    ``cbData`` and ``cbUncomp`` fields with that result as the seed.
+    """
+    whole = len(data) - len(data) % 4
+    result = seed
+    for (word,) in struct.iter_unpack("<I", data[:whole]):
+        result ^= word
+    result ^= int.from_bytes(data[whole:], "big")
+    return result & 0xFFFFFFFF
 
 
 @dataclass(frozen=True)
@@ -206,17 +207,14 @@ def _read_blocks(data: bytes, cab: Cabinet, folder: Folder, needed: Optional[int
 
 def _folder_stream(data: bytes, cab: Cabinet, folder: Folder, needed: int,
                    budget: Budget) -> Tuple[bytes, List[str], List[_Block]]:
-    """Decode a folder until *needed* bytes are available (LZX and Quantum: the whole folder)."""
+    """Decode a folder until *needed* bytes are available (LZX: the whole folder)."""
     method = folder.method
     window = (folder.compression >> 8) & 0x1F
-    if method in (COMP_LZX, COMP_QUANTUM):
+    if method == COMP_LZX:
         blocks, notes = _read_blocks(data, cab, folder, None)
         total = sum(block.unpacked for block in blocks)
-        budget.charge_inflate(total, f"{COMP_NAMES[method]} folder")
-        if method == COMP_LZX:
-            stream = lzx.decompress(b"".join(block.payload for block in blocks), window, total)
-        else:
-            stream = quantum.decompress(b"".join(block.payload + QUANTUM_TRAILER for block in blocks), window, total)
+        budget.charge_inflate(total, "LZX folder")
+        stream = lzx.decompress(b"".join(block.payload for block in blocks), window, total)
         return stream, notes, blocks
     blocks, notes = _read_blocks(data, cab, folder, needed)
     out = bytearray()
@@ -265,7 +263,7 @@ def _file_metadata(item: CabFile) -> Tuple[List[str], Optional[float], Optional[
 
 
 def extract(data: bytes, max_decomp: int = DEFAULT_MAX_DECOMP) -> List[Entry]:
-    """Every file in the cabinet (stored, MSZIP, Quantum and LZX folders)."""
+    """Every file in the cabinet (stored, MSZIP and LZX folders; Quantum files are listed as not readable)."""
     data = as_bytes(data)
     budget = Budget(max_decomp)
     cab = parse(data)
@@ -286,7 +284,9 @@ def extract(data: bytes, max_decomp: int = DEFAULT_MAX_DECOMP) -> List[Entry]:
             continue
         folder = cab.folders[item.folder]
         if item.folder not in streams:
-            if folder.method not in COMP_NAMES:
+            if folder.method == COMP_QUANTUM:
+                streams[item.folder] = (None, [], "Quantum compression is not supported", [])
+            elif folder.method not in COMP_NAMES:
                 streams[item.folder] = (None, [], f"type {folder.method} compression is not supported", [])
             else:
                 try:

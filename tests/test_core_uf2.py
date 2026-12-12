@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import hashlib
 import random
+import struct
+import time
 
 import pytest
 
@@ -201,6 +204,90 @@ def test_deterministic():
 def test_truncated_inputs():
     image = b.uf2_image(bytes(range(256)) * 3, 0x10000000, RP2040)
     assert _fuzz.truncations(uf2, image, step=7) > 200
+
+
+def _md5_block(address: int, payload: bytes, md5_range, block_no: int = 0, num_blocks: int = 1) -> bytes:
+    start, length, digest = md5_range
+    area = payload.ljust(476 - 24, b"\x00") + struct.pack("<II", start, length) + digest
+    return b.uf2_block(address, payload, 0x4000, block_no, num_blocks, 0, area[len(payload):])
+
+
+def test_md5_ranges_that_cover_the_region_again_and_again_are_bounded():
+    payload = b"p" * 256
+    spread = b"".join(b.uf2_block(i << 20, payload, 0, i, 16) for i in range(16))  # one 15 MiB region
+    region = (15 << 20) + 256
+    repeats = b"".join(_md5_block(0, payload, (0, region, i.to_bytes(16, "little")), 0, 16) for i in range(2000))
+    started = time.monotonic()
+    (entry,) = uf2.extract(spread + repeats)
+    assert time.monotonic() - started < 60  # hashing the region 2000 times took a quarter of an hour
+    assert len(entry.data) == region and "conflicting" not in entry.note
+    assert "MD5 mismatch in 2 of 2 ranges" in entry.note
+    assert "MD5 of 1998 further ranges not checked (they cover the image repeatedly)" in entry.note
+
+
+def test_md5_of_valid_files_is_still_checked_completely():
+    data = bytes(range(256)) * 64
+    blocks = b"".join(_md5_block(0x2000 + i * 256, data[i * 256:(i + 1) * 256],
+                                 (0x2000 + i * 256, 256, hashlib.md5(data[i * 256:(i + 1) * 256]).digest()), i, 64)
+                      for i in range(64))
+    (entry,) = uf2.extract(blocks)
+    assert entry.data == data and "MD5 verified (64 ranges)" in entry.note and "not checked" not in entry.note
+
+
+def test_md5_verification_polls_for_cancellation():
+    from container_pack.core.errors import Cancelled
+    from container_pack.core.limits import cancellation
+
+    payload = bytes(range(64))
+    block = uf2.Block(0, uf2.FLAG_MD5, 0x1000, payload, 0, 1, 0, md5=(0x1000, 64, hashlib.md5(payload).digest()))
+    assert uf2._md5_notes([block], 0x1000, bytearray(payload)) == ["MD5 verified (1 ranges)"]
+    with cancellation(lambda: True):
+        with pytest.raises(Cancelled):
+            uf2._md5_notes([block], 0x1000, bytearray(payload))
+
+
+def test_many_families_with_huge_block_counts_are_fast():
+    image = b"".join(b.uf2_block(0, b"x", 0x2000, 0, 0xFFFFFFFF, family) for family in range(1, 2001))
+    started = time.monotonic()
+    entries = uf2.extract(image)
+    assert time.monotonic() - started < 60  # counting 2^20 numbers per family took hours
+    assert len(entries) == 2000
+    assert all("1048575 of 4294967295 numbered blocks missing" in e.note for e in entries)
+
+
+def _reference_numbering(group):
+    """The original block-numbering check (one membership test per possible number)."""
+    totals = {block.num_blocks for block in group}
+    if len(totals) != 1:
+        return ["blocks disagree on the total block count"]
+    (total,) = totals
+    numbers = [block.block_no for block in group]
+    unique = set(numbers)
+    notes = []
+    missing = sum(1 for number in range(min(total, 1 << 20)) if number not in unique)
+    if missing:
+        notes.append(f"{missing} of {total} numbered blocks missing")
+    repeated = len(numbers) - len(unique)
+    if repeated:
+        notes.append(f"{repeated} blocks repeat a block number")
+    beyond = sum(1 for number in unique if number >= total)
+    if beyond:
+        notes.append(f"{beyond} block numbers beyond numBlocks {total}")
+    return notes
+
+
+def test_numbering_notes_match_the_reference():
+    rng = random.Random(29)
+    cases = []
+    for _ in range(400):
+        total = rng.choice([0, 1, 2, 3, 5, 8, 17, 40])
+        numbers = [rng.randrange(0, 48) for _ in range(rng.randint(1, 12))]
+        cases.append([uf2.Block(i, 0, 0, b"x", n, total, 0) for i, n in enumerate(numbers)])
+    edge = (1 << 20) - 2
+    cases.append([uf2.Block(i, 0, 0, b"x", n, (1 << 20) + 3, 0) for i, n in enumerate([edge, edge + 1, edge + 2, 5])])
+    cases.append([uf2.Block(0, 0, 0, b"x", 1, 2, 0), uf2.Block(1, 0, 0, b"x", 1, 3, 0)])
+    for group in cases:
+        assert uf2._numbering_notes(group) == _reference_numbering(group)
 
 
 def test_fuzz():

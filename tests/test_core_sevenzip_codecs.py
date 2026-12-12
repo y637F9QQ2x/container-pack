@@ -1,4 +1,4 @@
-"""7z coders added on top of the basic set: filters anywhere, BCJ2, PPMd, Deflate64, AES, metadata."""
+"""7z coders added on top of the basic set: filters anywhere, BCJ2, Deflate64, AES, metadata."""
 
 from __future__ import annotations
 
@@ -14,8 +14,7 @@ from container_pack.core import sevenzip as sz
 from container_pack.core.errors import LimitError, ParseError, PasswordRequired
 
 CODE_VECTORS = [
-    "7z_arm64.7z", "7z_arm64_lzma.7z", "7z_riscv.7z", "7z_bcj2_code.7z", "7z_bcj2_lzma.7z", "7z_ppmd_code.7z",
-    "7z_ppmd_o2.7z", "7z_ppmd_o32.7z", "7z_deflate64.7z", "7z_bcj_copy.7z", "7z_bcj_deflate.7z", "7z_armt_bzip2.7z",
+    "7z_bcj2_code.7z", "7z_bcj2_lzma.7z", "7z_deflate64.7z", "7z_bcj_copy.7z", "7z_bcj_deflate.7z", "7z_armt_bzip2.7z",
     "7z_swap2.7z", "7z_swap4.7z", "7z_ppc_lzma.7z", "7z_sparc_lzma.7z", "7z_ia64_lzma.7z", "7z_armt_lzma.7z",
     "7z_delta_lzma.7z", "7z_times.7z",
 ]
@@ -34,11 +33,6 @@ def test_coder_names_in_info():
     assert dict(sz.info(v.load("7z_bcj2_code.7z")))["Coders"] == "LZMA+LZMA+LZMA2+BCJ2"
     assert dict(sz.info(v.load("7z_swap2.7z")))["Coders"] == "Copy+SWAP2"
     assert sz.method_name(sz.M_DEFLATE64) == "Deflate64" and sz.method_name(b"\x04\xf7\x11\x01") == "ZSTD"
-
-
-def test_ppmd_model_restarts():
-    (entry,) = sz.extract(v.load("7z_ppmd_restart.7z"))
-    assert entry.name == "words60k.txt" and entry.data == v.PPMD_WORDS
 
 
 def test_filtered_lzma_folder_is_charged_once():
@@ -175,8 +169,10 @@ def test_packed_stream_crc_is_verified():
 @pytest.mark.parametrize("folder, packs, message", [
     (b"\x01\x14\x03\x03\x01\x1b\x02\x01\x00\x01", [5, 5], "BCJ2 coder with 2 inputs is not supported"),
     (b"\x01\x11\x00\x02\x01\x00\x01", [5, 5], "Copy coder with 2 inputs is not supported"),
-    (b"\x01\x21\x0a\x02\x00\x00", [5], "invalid ARM64 properties"),
-    (b"\x01\x23\x03\x04\x01\x05\x01\x00\x00\x00\x00", [5], "invalid PPMd properties"),
+    (b"\x01\x21\x0a\x02\x00\x00", [5], "method ARM64 is not supported"),
+    (b"\x01\x23\x03\x04\x01\x05\x01\x00\x00\x00\x00", [5], "method PPMd is not supported"),
+    (b"\x01\x21\x0b\x02\x00\x00", [5], "method RISCV is not supported"),
+    (b"\x01\x24\x03\x03\x01\x03\x01\x00", [5], "invalid BCJ properties"),
     (b"\x01\x04\x06\xf1\x07\x01", [5], "7zAES coder has no properties"),
 ])
 def test_coder_validation(folder, packs, message):
@@ -200,21 +196,91 @@ def test_coder_loops_are_detected():
         sz._check_graph(folder, [0, 1, 2], dict(folder.bonds), {})
 
 
-def test_ppmd_memory_is_bounded_by_the_limit():
-    data = v.load("7z_ppmd_code.7z")  # model memory 1 MiB
-    (problem,) = {e.error for e in sz.extract(data, max_decomp=200_000) if not e.ok}
-    assert "PPMd model needs 262144 bytes of memory" in problem
-
-
-@pytest.mark.parametrize("name, password", [("7z_bcj2.7z", None), ("7z_aes.7z", "Secret"), ("7z_ppmd.7z", None)])
-def test_first_bcj2_aes_and_ppmd_vectors_decode_and_are_documented_as_supported(name, password):
+@pytest.mark.parametrize("name, password", [("7z_bcj2.7z", None), ("7z_aes.7z", "Secret")])
+def test_first_bcj2_and_aes_vectors_decode_and_are_documented(name, password):
     entries = sz.extract(v.load(name), password=password)
     assert {e.name: e.data for e in entries} == v.SOURCE_FILES and all(e.ok for e in entries)
     import os
 
-    with open(os.path.join(v.VECTOR_DIR, "SOURCES.txt"), encoding="utf-8") as handle:
-        sources = handle.read()
-    assert "unsupported" not in sources.lower()
-    key = name[3:-3]  # "bcj2", "aes", "ppmd"
-    line = next(line for line in sources.splitlines() if f" {key}: " in line)
-    assert "unsupported" not in line
+    with open(os.path.join(v.VECTOR_DIR, "PROVENANCE.md"), encoding="utf-8") as handle:
+        provenance = handle.read()
+    key = name[3:-3]  # "bcj2", "aes"
+    assert f" {key} `" in provenance or f" {key}, " in provenance
+    for kept in ("7z_ppmd.7z", "7z_arm64.7z", "7z_riscv.7z"):  # documented as kept to test "not supported"
+        assert f"`{kept}`" in provenance
+    assert "not supported" in provenance
+
+
+# -- cancellation reaches through the pure-Python coders --------------------------------------------------
+
+
+def _cancel_once_inside(monkeypatch, module, function):
+    """A cancellation check that turns true as soon as ``module.function`` has been entered."""
+    inside = []
+    real = getattr(module, function)
+
+    def wrapped(*args, **kwargs):
+        inside.append(True)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(module, function, wrapped)
+    return lambda: bool(inside)
+
+
+def test_cancelling_inside_deflate64_stops_the_extraction(monkeypatch):
+    from container_pack.core import inflate
+    from container_pack.core.errors import Cancelled
+    from container_pack.core.limits import cancellation
+
+    with cancellation(_cancel_once_inside(monkeypatch, inflate, "inflate")):
+        with pytest.raises(Cancelled):
+            sz.extract(v.load("7z_deflate64.7z"))
+
+
+def test_cancelling_inside_lzx_stops_the_cabinet(monkeypatch):
+    from container_pack.core import cab, lzx
+    from container_pack.core.errors import Cancelled
+    from container_pack.core.limits import cancellation
+
+    with cancellation(_cancel_once_inside(monkeypatch, lzx, "_decompress")):
+        with pytest.raises(Cancelled):
+            cab.extract(v.load("cab_lzx.cab"))
+
+
+def test_aes_decrypts_only_the_blocks_the_unpack_size_needs(monkeypatch):
+    from container_pack.core import aes
+
+    lengths = []
+    real = aes.cbc_decrypt
+
+    def recording(key, iv, data):
+        lengths.append(len(data))
+        return real(key, iv, data)
+
+    monkeypatch.setattr(aes, "cbc_decrypt", recording)
+    coder = sz._Coder(sz.M_AES, 1, bytes([0x3F]))  # 0x3F rounds: the key is the padded password, no hashing
+    keys = sz._Keys("pw")
+    source = bytes(range(256)) * 4 + bytes(64 << 10)  # 1 KiB of ciphertext, then 64 KiB of junk
+    out = sz._run_coder(coder, [source], 20, sz.Budget(1 << 20), keys, "folder 0")
+    assert lengths == [32]  # ceil(20 / 16) * 16, not the whole packed stream
+    assert out == real(keys.key(0x3F, b""), bytes(16), source[:256])[:20]
+    lengths.clear()
+    assert sz._run_coder(coder, [source], 0, sz.Budget(1 << 20), keys, "folder 0") == b""
+    with pytest.raises(ParseError, match="shorter than 40 bytes"):
+        sz._run_coder(coder, [source[:32]], 40, sz.Budget(1 << 20), keys, "folder 0")
+    assert sz.extract(v.load("7z_aes.7z"), password="Secret")  # real archives still decrypt
+
+
+@pytest.mark.parametrize("window", [1, 2, 3, 7, 4096])
+def test_bcj2_windowed_search_matches_the_whole_stream_search(monkeypatch, window):
+    from container_pack.core import filters, reader
+
+    expected = {e.name: e.data for e in sz.extract(v.load("7z_bcj2_code.7z"))}
+    # a 0F 8x (Jcc) pair and E8 calls at every position relative to the window edges
+    main = (b"\x90\x0f\x85" + b"\x90" * 5 + b"\xe8\x0f\x80\xe9") * 40
+    rc = b"\x00" + bytes(4) + bytes(4096)  # code 0: every candidate decodes as "not converted"
+    whole = filters.bcj2_decode(main, bytes(4096), bytes(4096), rc, len(main))
+    assert whole == main
+    monkeypatch.setattr(reader, "FIND_WINDOW", window)
+    assert filters.bcj2_decode(main, bytes(4096), bytes(4096), rc, len(main)) == whole
+    assert {e.name: e.data for e in sz.extract(v.load("7z_bcj2_code.7z"))} == expected == v.CODE_FILES

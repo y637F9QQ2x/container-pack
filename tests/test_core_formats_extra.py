@@ -117,7 +117,7 @@ def test_vendor_boot_damage():
 
 
 def test_fuzz_vendor_boot():
-    assert _fuzz.run(vendor, [v.load("vendor_boot_v4.img"), v.load("vendor_boot_v3.img")], iterations=500) == 500
+    assert _fuzz.run(vendor, [v.load("vendor_boot_v4.img"), v.load("vendor_boot_v3.img")]) == _fuzz.ITERATIONS
 
 
 # -- PyInstaller ----------------------------------------------------------------------------

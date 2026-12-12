@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import marshal
 import struct
+import time
 import zlib
 
 import pytest
@@ -158,3 +160,63 @@ def test_fuzz():
     seeds = [KAT, b.pyinstaller_image([("a", b"a" * 300, "s", True), ("PYZ", b"P" * 64, "z", False)]),
              b.pyinstaller_image([("old", b"o", "x", False)], cookie=20, trailer=b"\x00" * 32)]
     assert _fuzz.run(pyi, seeds) == _fuzz.ITERATIONS
+
+
+# -- --key handling is bounded ------------------------------------------------------------------------------
+
+
+def test_key_candidates_are_capped_and_deduplicated_in_linear_time():
+    module = b"".join(b"\x5a\x10" + f"{i:016d}".encode() for i in range(100_000))
+    started = time.monotonic()
+    found = pyi._key_candidates(module)
+    assert time.monotonic() - started < 10  # a list membership test per candidate was quadratic
+    assert found == [f"{i:016d}".encode() for i in range(pyi.MAX_KEY_CANDIDATES)] and len(found) == 64
+    repeated = (b"\x5a\x10" + b"A" * 16) * 1000 + b"\x7a\x10" + b"B" * 16
+    assert pyi._key_candidates(repeated) == [b"A" * 16, b"B" * 16]
+
+
+def _encrypted_pyz(sizes) -> bytes:
+    body = bytearray()
+    toc = []
+    for index, size in enumerate(sizes):
+        toc.append((f"mod{index:03d}", (0, 13 + len(body), size)))
+        body += bytes((index + j) & 0xFF for j in range(min(size, 64))) + bytes(max(0, size - 64))
+    toc_offset = 13 + len(body)
+    return b"PYZ\x00" + b"\x42\x0d\x0d\x0a" + struct.pack("!i", toc_offset) + b"\x01" + bytes(body) + marshal.dumps(toc)
+
+
+def test_an_encrypted_pyz_without_a_working_key_fails_fast():
+    pyz = _encrypted_pyz([1 << 20] + [300] * 199)
+    key_module = b"\xe3" + b"\x5a\x10" + b"0000000WrongKey!" + b"\x5a\x10" + b"1111111WrongKey?"
+    data = b.pyinstaller_image([("PYZ-00.pyz", pyz, "z", False), (pyi.CRYPTO_KEY_MODULE, key_module, "m", False)])
+    started = time.monotonic()
+    entries = [e for e in pyi.extract(data) if e.name.startswith("PYZ-00.pyz_extracted/")]
+    assert time.monotonic() - started < 30  # each entry was decrypted in full with every key
+    assert len(entries) == 200
+    assert all("no working key was found in pyimod00_crypto_key" in e.error for e in entries)
+
+
+def test_key_test_decrypts_only_a_prefix(monkeypatch):
+    from container_pack.core import aes
+
+    lengths = []
+    real = aes.ctr_xcrypt
+
+    def recording(key, counter, blob):
+        lengths.append(len(blob))
+        return real(key, counter, blob)
+
+    monkeypatch.setattr(aes, "ctr_xcrypt", recording)
+    assert not pyi._decrypts(bytes(16) + bytes(1 << 20), b"0000000WrongKey!")
+    assert lengths == [1024]
+    assert not pyi._decrypts(bytes(17), b"0000000WrongKey!")  # too short to hold anything
+
+
+def test_invalid_utf8_names_are_replaced_not_smuggled_as_surrogates():
+    assert pyi.unmarshal(b"u" + (2).to_bytes(4, "little") + b"a\xff") == "a\ufffd"
+    assert pyi.unmarshal(b"t" + (3).to_bytes(4, "little") + b"\xed\xb3\xbf") == "\ufffd\ufffd\ufffd"
+    pyz = b"PYZ\x00" + b"\x42\x0d\x0d\x0a" + struct.pack("!i", 13) + b"\x00" + marshal.dumps([])
+    _magic, _encrypted, toc = pyi.read_pyz(pyz[:13] + b"[\x01\x00\x00\x00(\x02\x00\x00\x00u\x02\x00\x00\x00a\xff"
+                                           + b"(\x03\x00\x00\x00i\x00\x00\x00\x00i\x00\x00\x00\x00i\x00\x00\x00\x00")
+    assert toc[0].name == "a\ufffd"
+    "".join(entry.name for entry in toc).encode("utf-8")  # encodable strictly

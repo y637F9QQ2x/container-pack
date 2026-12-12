@@ -36,11 +36,21 @@ def _infos():
 def test_settings_schema_is_valid(plugin_env):
     assert bn.Settings.rejected == []
     assert set(bn.Settings.schema) == {key for key, _props in plugin_env.SETTINGS}
-    assert bn.Settings.groups == {"containerPack": "Container Pack"}
+    assert bn.Settings.groups == {"container_pack": "Container Pack"}
     for key, props in plugin_env.SETTINGS:
         assert json.loads(json.dumps(props)) == bn.Settings.schema[key]
         assert props["ignore"] == ["SettingsProjectScope", "SettingsResourceScope"]
-    assert "held in memory" in bn.Settings.schema["containerPack.maxExtractMiB"]["description"]
+        assert key.startswith("container_pack.")
+    assert "held in memory" in bn.Settings.schema["container_pack.maxExtractMiB"]["description"]
+    # every key of release 1.0.0 is named as the deprecated alias of its successor
+    assert {key: props.get("aliases") for key, props in plugin_env.SETTINGS} == {
+        "container_pack.maxExtractMiB": ["containerPack.maxExtractMiB"],
+        "container_pack.maxInputMiB": ["containerPack.maxInputMiB"],
+        "container_pack.formats": ["containerPack.formats"],
+        "container_pack.restoreExecutableBits": None,
+    }
+    restore = bn.Settings.schema["container_pack.restoreExecutableBits"]
+    assert restore["type"] == "boolean" and restore["default"] is False and "untrusted" in restore["description"]
 
 
 def test_read_config_defaults_and_overrides(plugin_env):
@@ -48,14 +58,43 @@ def test_read_config_defaults_and_overrides(plugin_env):
     assert config.max_decomp == 256 * 1024 * 1024 and config.max_input == 2048 * 1024 * 1024
     assert config.formats == registry.names() and config.warnings == ()
     settings = bn.Settings()
-    settings.set_integer("containerPack.maxExtractMiB", 0)
-    settings.set_integer("containerPack.maxInputMiB", 5)
-    settings.set_string_list("containerPack.formats", ["cab", "zip", "uf2"])
+    settings.set_integer("container_pack.maxExtractMiB", 0)
+    settings.set_integer("container_pack.maxInputMiB", 5)
+    settings.set_string_list("container_pack.formats", ["cab", "zip", "uf2"])
     config = plugin_env.read_config()
     assert config.max_decomp == 1024 * 1024 and config.max_input == 5 * 1024 * 1024
     assert config.formats == ("uf2", "cab") and config.warnings == ("unknown formats ignored: zip",)
-    settings.set_string_list("containerPack.formats", [])
+    settings.set_string_list("container_pack.formats", [])
     assert plugin_env.read_config().formats == registry.names()
+    assert plugin_env.read_config().restore_executable is False
+    settings.set_bool("container_pack.restoreExecutableBits", True)
+    assert plugin_env.read_config().restore_executable is True
+
+
+def test_executable_bits_follow_the_setting(plugin_env, tmp_path, monkeypatch):
+    seen = []
+    monkeypatch.setattr(adapter, "_apply_metadata", lambda path, entry, executable=False: seen.append(executable))
+    data = b.cab_image([(0, [("tool.exe", b"MZ")])])
+    bn.queue_response("directory", str(tmp_path))
+    plugin_env.cmd_extract_all(_view(data))
+    bn.Settings().set_bool("container_pack.restoreExecutableBits", True)
+    bn.queue_response("directory", str(tmp_path))
+    plugin_env.cmd_extract_all(_view(data))
+    bn.queue_response("choice", 0)
+    bn.queue_response("save_filename", str(tmp_path / "one.exe"))
+    plugin_env.cmd_extract_one(_view(data))
+    assert seen == [False, True, True]
+
+
+def test_a_summary_stored_by_release_1_0_0_moves_to_the_versioned_state(plugin_env):
+    view = _view(UF2)
+    old = {"format": "uf2", "entries": 1, "errors": 0, "bytes": 1024}
+    view.store_metadata(adapter.LEGACY_SUMMARY_KEY, old)
+    task = plugin_env.cmd_extract_all(view)  # cancelled at the folder prompt, after the migration
+    assert task.failure is None
+    assert adapter.LEGACY_SUMMARY_KEY not in view.metadata
+    assert json.loads(view.query_metadata(adapter.STATE_KEY)) == {"format": "container-pack-state", "version": 1,
+                                                                   "summary": old}
 
 
 def test_read_config_without_registered_settings(monkeypatch):
@@ -85,7 +124,7 @@ def test_identify_reports_and_stores_a_summary(plugin_env):
     assert title == "Container Pack: sample.bin"
     assert "rp2040\\_10000000.bin" in markdown and "UF2 firmware image" in markdown
     assert "File offset" in plain
-    assert view.query_metadata(adapter.METADATA_KEY) == {"format": "uf2", "entries": 1, "errors": 0, "bytes": 1024}
+    assert adapter.load_summary(view) == {"format": "uf2", "entries": 1, "errors": 0, "bytes": 1024}
     assert any("sample.bin detected as UF2 firmware image with 1 entries" in text for text in _infos())
 
 
@@ -98,7 +137,7 @@ def test_identify_rejects_unknown_data(plugin_env):
 
 
 def test_identify_shows_the_header_when_a_limit_stops_the_entries(plugin_env):
-    bn.Settings().set_integer("containerPack.maxExtractMiB", 1)
+    bn.Settings().set_integer("container_pack.maxExtractMiB", 1)
     sparse, _ = b.sparse_image([("fill", b"abcd", 600)])  # 2.3 MiB when expanded
     view = _view(sparse)
     task = plugin_env.cmd_identify(view)
@@ -107,18 +146,18 @@ def test_identify_shows_the_header_when_a_limit_stops_the_entries(plugin_env):
     assert "Entries could not be listed" in markdown and "Expanded size" in markdown
     assert "Hint: To list the entries, it needs at least 2.3 MiB; raise Settings > Container Pack > " \
            "Extraction limit (MiB) (currently 1 MiB) to at least 3" in plain
-    assert view.query_metadata(adapter.METADATA_KEY)["problem"]
+    assert adapter.load_summary(view)["problem"]
     assert any("its entries could not be listed" in text for level, text in bn.LOG if level == "warn")
 
 
 def test_input_limit_is_reported(plugin_env):
-    bn.Settings().set_integer("containerPack.maxInputMiB", 1)
+    bn.Settings().set_integer("container_pack.maxInputMiB", 1)
     task = plugin_env.cmd_identify(_view(bytes(2 * 1024 * 1024)))
     assert "input size limit is 1 MiB" in task.failure
 
 
 def test_limits_stop_extraction_with_advice(plugin_env, tmp_path):
-    bn.Settings().set_integer("containerPack.maxExtractMiB", 1)
+    bn.Settings().set_integer("container_pack.maxExtractMiB", 1)
     sparse, _ = b.sparse_image([("fill", b"abcd", 600)])
     task = plugin_env.cmd_extract_all(_view(sparse))
     assert task.failure.startswith("limit reached:")
@@ -126,13 +165,13 @@ def test_limits_stop_extraction_with_advice(plugin_env, tmp_path):
 
 
 def test_disabled_format_is_not_detected(plugin_env):
-    bn.Settings().set_string_list("containerPack.formats", ["cab"])
+    bn.Settings().set_string_list("container_pack.formats", ["cab"])
     task = plugin_env.cmd_identify(_view(UF2))
     assert task.failure == ("no supported container format detected (tried: Microsoft Cabinet archive); "
                             "some formats are disabled in the Container Pack > Formats setting. If a container "
                             "is embedded in this file (a self-extracting archive, a firmware image), run "
                             "Container Pack > Scan for Embedded Containers to find it")
-    bn.Settings().set_string_list("containerPack.formats", ["bogus"])
+    bn.Settings().set_string_list("container_pack.formats", ["bogus"])
     plugin_env.cmd_identify(_view(UF2))
     assert ("warn", "Container Pack: unknown formats ignored: bogus") in bn.LOG
 
@@ -317,6 +356,21 @@ def test_large_archives_ask_for_a_number_or_filter(plugin_env, tmp_path):
     assert len(bn.MESSAGES) == count
 
 
+def test_entry_number_filter_accepts_only_decimal_digits(plugin_env, tmp_path):
+    files = {f"dir{i % 3}/file{i:04d}.txt": bytes([i % 256]) for i in range(400)}
+    view = _view(b.cfb_image(files))
+    bn.queue_response("text_line", "#\u00b2")  # isdigit() is true for it, int() rejects it
+    task = plugin_env.cmd_extract_one(view)
+    assert task.failure is None and not _errors()
+    assert "matches '#\u00b2'" in bn.MESSAGES[-1][1]  # treated as text to search for
+    target = tmp_path / "twelve"
+    bn.queue_response("text_line", "#12")
+    bn.queue_response("save_filename", str(target))
+    task = plugin_env.cmd_extract_one(view)
+    assert task.failure is None and target.exists()
+    assert bn.PROMPTS[-1][0] == "save_filename" and "Saved " in bn.MESSAGES[-1][1]
+
+
 def test_open_entry_in_a_new_tab(plugin_env):
     bn.queue_response("choice", 0)
     plugin_env.cmd_open_entry(_view(UF2))
@@ -337,7 +391,7 @@ def test_annotate(plugin_env):
     task = plugin_env.cmd_annotate(view)
     assert task.failure is None and len(view.comments) == 2 and len(view.tags) == 2
     assert all(text.startswith("[Container Pack] Microsoft Cabinet archive entry ") for text in view.comments.values())
-    assert view.metadata[adapter.METADATA_KEY]["entries"] == 2
+    assert adapter.load_summary(view)["entries"] == 2
     assert bn.MESSAGES[0][1] == "Placed 2 comments and tags for 2 entries of sample.bin."
 
 
@@ -374,7 +428,7 @@ def test_scan_for_embedded_containers(plugin_env, tmp_path):
     assert "**Embedded at file offset:** 0x12c" in markdown
     readme = next(line for line in markdown.splitlines() if "readme.txt" in line)
     assert "| 0x" in readme
-    assert adapter.METADATA_KEY not in view.metadata  # only the whole-file analysis is stored
+    assert adapter.STATE_KEY not in view.metadata  # only the whole-file analysis is stored
     bn.queue_response("choice", 0)
     bn.queue_response("choice", 1)
     bn.queue_response("directory", str(tmp_path))
@@ -428,10 +482,19 @@ def test_progress_text_is_updated(plugin_env):
 def test_bad_setting_values_and_registration_failures(plugin_env, monkeypatch):
     monkeypatch.setattr(bn.Settings, "get_integer", lambda self, key, resource=None: "not a number")
     assert plugin_env.read_config().max_decomp == 256 * 1024 * 1024
+    # a real failure: the registration is refused and the key is not registered afterwards
     monkeypatch.setattr(bn.Settings, "register_setting", lambda self, key, properties: False)
+    monkeypatch.setattr(bn.Settings, "contains", lambda self, key: False)
     plugin_env._register_settings()
     warnings = [text for level, text in bn.LOG if level == "warn"]
     assert warnings == [f"Container Pack: could not register setting {key}" for key, _props in plugin_env.SETTINGS]
+
+
+def test_refused_registration_of_an_existing_setting_is_not_a_failure(plugin_env):
+    """Binary Ninja refuses a key that is already registered (a second install) without raising."""
+    plugin_env._register_settings()  # every key is registered already
+    assert not [text for level, text in bn.LOG if level == "warn"]
+    assert set(bn.Settings.schema) == {key for key, _props in plugin_env.SETTINGS}
 
 
 @pytest.mark.parametrize("command", ["cmd_extract_one", "cmd_open_entry", "cmd_annotate"])
@@ -499,7 +562,7 @@ def _written_bytes(folder) -> int:
 
 
 def test_nested_unpacking_stays_within_the_one_extraction_limit(plugin_env, tmp_path):
-    bn.Settings().set_integer("containerPack.maxExtractMiB", 4)
+    bn.Settings().set_integer("container_pack.maxExtractMiB", 4)
     bomb = _nested_bomb(6, 3 << 20)
     assert len(bomb) < 8192
     bn.queue_response("directory", str(tmp_path))
@@ -517,7 +580,7 @@ def test_nested_unpacking_stays_within_the_one_extraction_limit(plugin_env, tmp_
 
 
 def test_an_oversized_nested_container_is_skipped_not_fatal(plugin_env, tmp_path):
-    bn.Settings().set_integer("containerPack.maxExtractMiB", 1)
+    bn.Settings().set_integer("container_pack.maxExtractMiB", 1)
     big = b.sevenzip_image([("huge.bin", bytes(2 << 20))], method="lzma2")
     small = b.cab_image([(0, [("ok.txt", b"fine")])])
     outer = b.cab_image([(0, [("big.7z", big), ("small.cab", small), ("plain.txt", b"p")])])

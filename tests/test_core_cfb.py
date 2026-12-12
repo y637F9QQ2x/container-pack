@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import random
 import struct
+import time
 
 import pytest
 
@@ -41,28 +42,23 @@ def test_windows_structured_storage_v4():
     assert dict(cfb.info(data))["Sector size"] == "4096 bytes (4 KiB)"
 
 
-def test_windows_installer_stream_names():
+#: The stream names Windows Installer wrote into msi_tiny.msi, as stored (code points of the CJK range).
+MSI_STREAMS = {
+    "\u4840\u3b3f\u43f2\u4438\u45b1": 16,
+    "\u4840\u3f7f\u4164\u422f\u4836": 2,
+    "\u4840\u4559\u44f2\u4568\u4737": 4,
+    "\u4840\u3f3f\u4577\u446c\u3b6a\u45e4\u4824": 43,
+    "\u4840\u3f3f\u4577\u446c\u3e6a\u44b2\u482f": 36,
+}
+
+
+def test_windows_installer_stream_names_are_shown_as_stored():
+    # no public specification documents how Windows Installer packs these names, so they are not decoded
     data = v.load("msi_tiny.msi")
-    raw = {e.name: e for e in cfb.CompoundFile(data).entries if e.kind == cfb.TYPE_STREAM}
-    decoded = {cfb.decode_msi_name(name): name for name in raw}
-    assert decoded["!_Tables"] == "䡀㽿䅤䈯䠶"
-    assert decoded["!_StringPool"] == "䡀㼿䕷䑬㹪䒲䠯"
-    names = [e.name for e in cfb.extract(data)]
-    assert sorted(names) == sorted(["!_Tables", "!_Columns", "!_StringPool", "!_StringData", "!Property"])
-
-
-def test_msi_name_decoding_rules():
-    assert cfb.decode_msi_name("") == ""
-    assert cfb.decode_msi_name("Root Entry") == "Root Entry"
-    assert cfb.decode_msi_name("\x05SummaryInformation") == "\x05SummaryInformation"
-    assert cfb.decode_msi_name("䡀") == "!"
-    assert cfb.decode_msi_name("A䡀") == "A䡀"  # mixed names are left alone, as 7-Zip does
-    rng = random.Random(7)
-    alphabet = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz._"
-    for _ in range(200):
-        name = "".join(rng.choice(alphabet) for _ in range(rng.randint(1, 30)))
-        assert cfb.decode_msi_name(b.msi_encode(name)) == name
-        assert cfb.decode_msi_name(b.msi_encode(name, table=True)) == "!" + name
+    entries = {e.name: e for e in cfb.extract(data)}
+    assert {name: len(entry.data) for name, entry in entries.items()} == MSI_STREAMS
+    assert b"Container Pack Test" in b"".join(entry.data for entry in entries.values())
+    assert not hasattr(cfb, "decode_msi_name")
 
 
 # -- round trips --------------------------------------------------------------------
@@ -236,7 +232,7 @@ def test_fuzz():
     seeds = [
         b.cfb_image({"a": b"a" * 100, "S/b": b"b" * 5000, "S/T/c": b""}),
         b.cfb_image({"x": b"x" * 4096}, version=4)[:9000],
-        b.cfb_image({b.msi_encode("Tables", True): b"tt"}),
+        b.cfb_image({"\u4840\u3f7f\u4164\u422f\u4836": b"tt"}),
         v.load("cfb_v3.cfb"),
     ]
     assert _fuzz.run(cfb, seeds) == _fuzz.ITERATIONS
@@ -271,3 +267,41 @@ def test_stream_offset_of_a_broken_chain():
     broken = cfb.CompoundFile(bytes(data))
     assert broken.stream_offset(big) is None
     assert parsed.stream_offset(big) == (big.start + 1) * 512
+
+
+def test_entries_sharing_a_long_broken_chain_are_bounded():
+    sectors_in_chain = 4000
+    sharers = 5000
+    streams = {"big": b"B" * (512 * sectors_in_chain)}
+    streams.update({f"e{i:04d}": b"" for i in range(sharers)})
+    data = bytearray(b.cfb_image(streams))
+    parsed = cfb.CompoundFile(bytes(data))
+    big = next(e for e in parsed.entries if e.name == "big")
+    # the chain breaks one sector before its end, so every reader walks 3999 sectors before failing
+    link = big.start + sectors_in_chain - 2
+    fat_sector = struct.unpack_from("<I", data, 76 + 4 * (link // 128))[0]
+    struct.pack_into("<I", data, (fat_sector + 1) * 512 + 4 * (link % 128), 0xFFFFFFF0)
+    directory = parsed.chain(parsed.first_dir, parsed.fat, parsed.num_sectors, "directory")
+    for entry in parsed.entries:
+        if entry.name.startswith("e"):
+            offset = (directory[entry.index // 4] + 1) * 512 + (entry.index % 4) * 128
+            struct.pack_into("<IQ", data, offset + 116, big.start, big.size)
+    started = time.monotonic()
+    entries = cfb.extract(bytes(data))
+    assert time.monotonic() - started < 60  # every entry re-walking the chain: entries x chain length steps
+    assert len(entries) == sharers + 1 and not any(e.ok for e in entries)
+    overlap = [e for e in entries if "sector chains overlap more than a valid file allows" in e.error]
+    broken = [e for e in entries if "broken sector chain" in e.error]
+    assert len(overlap) >= sharers - 20 and 1 <= len(broken) <= 20
+    assert len(overlap) + len(broken) == len(entries)
+
+
+def test_valid_files_stay_within_the_chain_budget():
+    data = b.cfb_image({f"s{i:03d}": bytes([i]) * (100 + 37 * i) for i in range(200)}, version=4)
+    parsed = cfb.CompoundFile(data)
+    assert all(e.ok for e in cfb.extract(data)) and len(cfb.extract(data)) == 200
+    assert dict(cfb.info(data))["Streams"] == "200"
+    for path, entry, _problem in parsed.walk():
+        parsed.read_stream(entry)
+        parsed.stream_offset(entry)
+    assert 0 < parsed._chain_work <= parsed._chain_limit // 2

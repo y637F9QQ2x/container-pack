@@ -1,7 +1,8 @@
 """Android sparse images (``img2simg`` / ``simg2img`` format).
 
-Reference: AOSP ``system/core/libsparse/sparse_format.h``.  A 28-byte file
-header is followed by ``total_chunks`` chunks, each with a 12-byte header:
+The format is the one AOSP's libsparse defines (``sparse_format.h``,
+Apache-2.0); no AOSP code is used.  A 28-byte file header is followed by
+``total_chunks`` chunks, each with a 12-byte header:
 
 * ``0xCAC1`` RAW: ``chunk_sz * blk_sz`` literal bytes follow
 * ``0xCAC2`` FILL: a 4-byte pattern repeated over ``chunk_sz`` blocks

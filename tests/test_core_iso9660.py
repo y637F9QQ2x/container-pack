@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import struct
+import time
 
 import pytest
 
@@ -325,3 +326,173 @@ def test_path_table_parsing_rules():
     assert iso.parse_path_table(bytes(broken), volume) == [("", volume.root_extent)]
     empty = iso.Volume(False, 2048, 0, 0, 0, 0, 10 ** 6, "", "")
     assert iso.parse_path_table(image, empty) == []
+
+
+# -- hostile layouts: overlapping directories, CE loops, interleaved run explosions ------------------------
+
+
+def _serialize(records) -> bytes:
+    out = bytearray()
+    for record in records:
+        room = 2048 - len(out) % 2048
+        if len(record) > room:
+            out += bytes(room)
+        out += record
+    out += bytes((-len(out)) % 2048)
+    return bytes(out)
+
+
+def _hand_built_iso(root_records, sectors: int, root_extent: int = 20, fill=None, dot_su: bytes = b"") -> bytes:
+    """An ISO whose root directory (at *root_extent*) holds *root_records* after "." and "..".
+
+    *fill* maps a sector number to the 2048 bytes stored there; *dot_su* is the
+    system use area of the root's "." record (``SP`` marks Rock Ridge).
+    """
+    image = bytearray(sectors * 2048)
+    for sector, raw in (fill or {}).items():
+        image[sector * 2048:(sector + 1) * 2048] = raw
+
+    def root_directory(size: int) -> bytes:
+        return _serialize([b.iso_record(root_extent, size, 2, b"\x00", dot_su),
+                           b.iso_record(root_extent, size, 2, b"\x01")] + list(root_records))
+
+    root = root_directory(len(root_directory(0)))  # a record's length does not depend on the size it holds
+    image[root_extent * 2048:root_extent * 2048 + len(root)] = root
+    desc = bytearray(2048)
+    desc[0:7] = b"\x01CD001\x01"
+    desc[80:88] = struct.pack("<I", sectors) + struct.pack(">I", sectors)
+    desc[128:132] = struct.pack("<H", 2048) + struct.pack(">H", 2048)
+    desc[156:190] = b.iso_record(root_extent, len(root), 2, b"\x00")
+    image[16 * 2048:17 * 2048] = desc
+    image[17 * 2048:17 * 2048 + 7] = b"\xffCD001\x01"
+    return bytes(image)
+
+
+def _overlapping_directories_image() -> bytes:
+    sectors = 1024  # 2 MiB
+    first = 100
+    associated = b.iso_record(0, 0, 0x04, b"A")  # parsed, but never an entry
+    full_sector = (associated * (2048 // len(associated))).ljust(2048, b"\x00")
+    records = [b.iso_record(first + i, (sectors - first - i) * 2048, 2, f"D{i:03d}".encode())
+               for i in range(sectors - first)]
+    return _hand_built_iso(records, sectors, fill={s: full_sector for s in range(first, sectors)})
+
+
+def test_overlapping_directory_extents_stop_the_walk():
+    data = _overlapping_directories_image()
+    started = time.monotonic()
+    entries = iso.extract(data)
+    rows = dict(iso.info(data))
+    assert time.monotonic() - started < 60  # each directory re-parsed the image tail: minutes per walk
+    problems = [e for e in entries if "the walk stopped" in e.error]
+    assert len(problems) == 1 and problems[0].error.startswith("directories overlap")
+    assert rows["Hierarchy used"] == "primary (ISO 9660 names)"
+
+
+def test_walks_poll_for_cancellation():
+    from container_pack.core.errors import Cancelled
+    from container_pack.core.limits import cancellation
+
+    data = _overlapping_directories_image()
+    with cancellation(lambda: True):
+        with pytest.raises(Cancelled):
+            iso.info(data)
+        with pytest.raises(Cancelled):
+            iso.extract(data)
+
+
+def test_self_referencing_continuation_areas_are_bounded():
+    ce_sector = 60
+    ce = b"CE\x1c\x01" + struct.pack("<I", ce_sector) + struct.pack(">I", ce_sector) + bytes(8) \
+        + struct.pack("<I", 8192) + struct.pack(">I", 8192)
+    area = ce + b"XX\x04\x01" * ((8192 - len(ce)) // 4)  # the area continues in itself, full of tiny entries
+    fill = {ce_sector + i: area[i * 2048:(i + 1) * 2048] for i in range(4)}
+    records = [b.iso_record(64, 0, 0, f"F{i:04d}".encode(), ce) for i in range(1000)]
+    data = _hand_built_iso(records, 64, fill=fill, dot_su=b"SP\x07\x01\xbe\xef\x00")  # SP: Rock Ridge
+    started = time.monotonic()
+    entries = iso.extract(data)
+    assert time.monotonic() - started < 60  # 16 hops of 8 KiB per record took minutes
+    assert len(entries) == 1000 and all(e.ok and e.data == b"" for e in entries)
+    assert dict(iso.info(data))["Hierarchy used"] == "primary (Rock Ridge)"
+    # a single record still follows its continuation areas (up to the hop limit)
+    walker = iso._Walker(data, iso.read_volumes(data)[0], True, 0, None, dry=True)
+    assert iso._rock_ridge(data, walker.volume, ce, walker._charge) == iso._RockRidge()
+    assert walker.work == 16 * 8192
+
+
+def _interleaved_parts_image(parts: int) -> bytes:
+    records = []
+    for index in range(parts):
+        record = bytearray(b.iso_record(19, 1 << 31, 0x80 if index < parts - 1 else 0, b"BIG.BIN;1"))
+        record[26] = 1  # file unit size: one block
+        record[27] = 1  # interleave gap: one block -> 2^20 runs of 2048 bytes per part
+        records.append(bytes(record))
+    return _hand_built_iso(records, 22)
+
+
+@pytest.mark.parametrize("parts", [4, 60])
+def test_interleaved_parts_are_validated_without_listing_their_runs(parts):
+    import tracemalloc
+
+    data = _interleaved_parts_image(parts)
+    tracemalloc.start()
+    try:
+        started = time.monotonic()
+        (entry,) = iso.extract(data)
+        _current, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert time.monotonic() - started < 30 and peak < 16 << 20
+    assert entry.name == "BIG.BIN" and "runs past the end of the image" in entry.error
+    # runs 0 and 1 (sectors 19 and 21) fit the 22-sector image; run 2 (sector 23) is the first that does not
+    assert entry.error == f"file data at {23 * 2048:#x} (+0x800) runs past the end of the image"
+
+
+def _reference_runs(part, block):
+    """The original run list of one extent (raises like the parser)."""
+    start = (part.extent + part.xar) * block
+    if not part.unit_size and not part.gap:
+        return [(start, part.size)]
+    if not part.unit_size:
+        raise ParseError("interleaved file with a zero file unit size")
+    unit = part.unit_size * block
+    stride = (part.unit_size + part.gap) * block
+    runs = []
+    remaining = part.size
+    position = start
+    while remaining > 0:
+        take = min(unit, remaining)
+        runs.append((position, take))
+        remaining -= take
+        position += stride
+        if len(runs) > (1 << 20):
+            raise ParseError("interleaved file has too many units")
+    return runs
+
+
+def test_analytic_run_checks_match_the_listed_runs():
+    import random
+
+    from container_pack.core.limits import Budget, Collector
+
+    rng = random.Random(5)
+    for _ in range(3000):
+        block = rng.choice([512, 2048])
+        data = bytes(rng.randint(0, 40) * 512 + rng.randint(0, 3))
+        volume = iso.Volume(False, block, 0, 0, 0, 0, 0, "", "")
+        walker = iso._Walker(data, volume, False, 0, Collector(Budget(1 << 30)))
+        part = iso._Record(0, rng.randint(0, 30), rng.choice([0, 1, rng.randint(0, 30000)]), 0,
+                           rng.choice([0, 0, 1, 2, 3]), rng.choice([0, 0, 1, 2]), b"F", b"", xar=rng.choice([0, 0, 1]))
+        try:
+            expected = _reference_runs(part, block)
+        except ParseError as exc:
+            with pytest.raises(ParseError, match=str(exc)):
+                walker._shape(part)
+            continue
+        shape = walker._shape(part)
+        assert [walker._run(part, shape, index) for index in range(shape[3])] == expected
+        bad = next(((s, n) for s, n in expected if s > len(data) or n > len(data) - s), None)
+        assert walker._first_bad_run(part, shape) == bad
+    huge = iso._Record(0, 1, (1 << 31) + 1, 0, 1, 0, b"F", b"")
+    with pytest.raises(ParseError, match="too many units"):
+        iso._Walker(b"", iso.Volume(False, 2048, 0, 0, 0, 0, 0, "", ""), False, 0, None)._shape(huge)

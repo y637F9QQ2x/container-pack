@@ -1,7 +1,10 @@
 """Android boot images, header versions 0 to 4.
 
-Reference: AOSP ``system/tools/mkbootimg/include/bootimg/bootimg.h`` and the
-section layout computed by ``unpack_bootimg.py``.
+The header layouts are those documented by the Android Open Source Project
+(the "Boot image header" pages of source.android.com and
+``system/tools/mkbootimg/include/bootimg/bootimg.h``, Apache-2.0); sections
+are laid out the way AOSP's ``unpack_bootimg.py`` documents them.  No AOSP
+code is used.
 
 * v0-v2: the header occupies one page (``page_size`` from the header);
   kernel, ramdisk and second-stage images follow, each page-aligned.  v1

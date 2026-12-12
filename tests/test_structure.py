@@ -58,17 +58,75 @@ def test_python_310_syntax(path):
         ast.parse(handle.read(), path, feature_version=(3, 10))
 
 
+BANNED_MODULES = {"subprocess", "socket", "ssl", "urllib", "http", "ftplib", "smtplib", "requests", "pickle", "marshal",
+                  "shelve", "tomllib", "ctypes", "multiprocessing", "webbrowser", "asyncio"}
+BANNED_CALLS = {"eval", "exec", "compile", "__import__", "breakpoint", "input"}
+BANNED_OS_CALLS = {"system", "popen", "startfile", "fork", "remove", "unlink"}
+
+
 @pytest.mark.parametrize("path", ALL_SOURCES, ids=lambda p: os.path.relpath(p, ROOT))
 def test_no_risky_or_too_new_apis(path):
     tree = _tree(path)
-    banned_modules = {"subprocess", "socket", "urllib", "http", "requests", "pickle", "marshal", "tomllib", "ctypes"}
     for _level, module in _imports(tree):
-        assert module.split(".")[0] not in banned_modules, module
+        assert module.split(".")[0] not in BANNED_MODULES, module
     for node in ast.walk(tree):
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
-            assert node.func.id not in ("eval", "exec", "compile", "__import__"), node.func.id
+            assert node.func.id not in BANNED_CALLS, node.func.id
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and \
+                isinstance(node.func.value, ast.Name) and node.func.value.id == "os":
+            attr = node.func.attr
+            assert attr not in BANNED_OS_CALLS and not attr.startswith(("spawn", "exec")), f"os.{attr}"
         if isinstance(node, ast.ImportFrom) and node.module == "typing":
             assert not {alias.name for alias in node.names} & {"Self", "override", "TypeAliasType"}
+
+
+def _repo_text(*parts: str) -> str:
+    with open(os.path.join(ROOT, *parts), encoding="utf-8") as handle:
+        return handle.read()
+
+
+def test_gitattributes_forces_lf():
+    assert _repo_text(".gitattributes") == "* text=auto eol=lf\n"
+
+
+def test_ci_runs_the_full_matrix_with_coverage():
+    ci = _repo_text(".github", "workflows", "ci.yml")
+    for needle in ("ubuntu-latest", "windows-latest", "macos-latest", '"3.10"', '"3.11"', '"3.12"', '"3.13"',
+                   "fail-fast: false", "coverage run", "coverage report"):
+        assert needle in ci, needle
+
+
+def test_release_workflow_is_the_vector35_template():
+    release = _repo_text(".github", "workflows", "release.yml")
+    assert "Vector35/plugin_actions@v1" in release and "workflow_dispatch" in release
+
+
+#: Attribution phrases that must never ship, hex-encoded so that this file does not contain them itself.
+ATTRIBUTION_PHRASES = tuple(bytes.fromhex(phrase).decode("ascii") for phrase in (
+    "636f2d617574686f7265642d6279", "67656e657261746564207769746820636c61756465", "616e7468726f706963",
+    "636c617564652e6169"))
+
+
+def test_no_ai_attribution_in_the_shipped_text():
+    for name in ("README.md", "plugin.json", "pyproject.toml", "LICENSE"):
+        lowered = _repo_text(name).lower()
+        for phrase in ATTRIBUTION_PHRASES:
+            assert phrase not in lowered, f"{name} mentions {phrase!r}"
+    for path in ALL_SOURCES:
+        with open(path, encoding="utf-8") as handle:
+            lowered = handle.read().lower()
+        for phrase in ATTRIBUTION_PHRASES:
+            assert phrase not in lowered, f"{os.path.relpath(path, ROOT)} mentions {phrase!r}"
+
+
+def test_no_author_byline_in_the_readme():
+    """The author's name is only in LICENSE and plugin.json; the README ends with the short licence line."""
+    readme = _repo_text("README.md")
+    assert "Matsumoto" not in readme
+    assert readme.endswith("MIT, see [LICENSE](LICENSE).\n")
+    lowered = readme.lower()
+    for byline in ("written by", "created by", "author:", "developed by", "maintained by"):
+        assert byline not in lowered, byline
 
 
 @pytest.mark.parametrize("path", ALL_SOURCES[:-1], ids=lambda p: os.path.relpath(p, ROOT))

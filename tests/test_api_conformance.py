@@ -84,6 +84,11 @@ SIGNATURES = [
     ("settings.py", "Settings", "contains", ["key"]),
     ("settings.py", "Settings", "get_integer", ["key", "resource"]),
     ("settings.py", "Settings", "get_string_list", ["key", "resource"]),
+    ("settings.py", "Settings", "get_bool", ["key", "resource"]),
+    ("settings.py", "Settings", "set_integer", ["key", "value", "resource", "scope"]),
+    ("settings.py", "Settings", "set_string_list", ["key", "value", "resource", "scope"]),
+    ("settings.py", "Settings", "serialize_settings", ["resource", "scope"]),
+    ("binaryview.py", "BinaryView", "remove_metadata", ["key"]),
     ("interaction.py", None, "get_directory_name_input", ["prompt", "default_name"]),
     ("interaction.py", None, "get_save_filename_input", ["prompt", "ext", "default_name"]),
     ("interaction.py", None, "get_choice_input", ["prompt", "title", "choices"]),
@@ -114,6 +119,7 @@ SIGNATURES = [
     ("binaryview.py", "BinaryView", "remove_user_data_tags_of_type", ["addr", "tag_type"]),
     ("binaryview.py", "BinaryView", "store_metadata", ["key", "md", "flags"]),
     ("mainthread.py", None, "execute_on_main_thread_and_wait", ["func"]),
+    ("__init__.py", None, "core_ui_enabled", []),
 ]
 
 

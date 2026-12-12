@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import random
 import struct
+import time
 
 import pytest
 
@@ -314,3 +315,39 @@ def test_fuzz():
         b.squashfs_image({"z": b"zz" * 3000}, comp="xz", fragments=False),
     ]
     assert _fuzz.run(squashfs, seeds) == _fuzz.ITERATIONS
+
+
+# -- listings shared by many directories ---------------------------------------------------------------
+
+
+def test_a_listing_shared_by_many_directories_is_not_reparsed_entry_by_entry(monkeypatch):
+    data = b.squashfs_shared_listing(600)
+    parsed = []
+    real = squashfs._Image.inode
+
+    def counting(self, ref):
+        parsed.append(ref)
+        return real(self, ref)
+
+    monkeypatch.setattr(squashfs._Image, "inode", counting)
+    started = time.monotonic()
+    entries = squashfs.extract(data)
+    assert time.monotonic() - started < 60
+    assert list(entries) == [] and len(entries.directories) == 600
+    assert len(parsed) == 601  # the root and each directory once, not once per listing entry (360,600 times)
+
+
+def test_listings_repeating_entries_stop_the_walk(monkeypatch):
+    monkeypatch.setattr(squashfs, "MAX_ENTRIES", 10)  # a valid image has at most 4 * MAX_ENTRIES listing entries
+    (entry,) = squashfs.extract(b.squashfs_shared_listing(300))
+    assert entry.name == "d00000/" and entry.error.endswith("the walk stopped")
+
+
+def test_walking_shared_listings_polls_for_cancellation():
+    from container_pack.core.errors import Cancelled
+    from container_pack.core.limits import cancellation
+
+    data = b.squashfs_shared_listing(300)
+    with cancellation(lambda: True):
+        with pytest.raises(Cancelled):
+            squashfs.extract(data)

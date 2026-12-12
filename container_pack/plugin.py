@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import math
 import os
 import traceback
 from dataclasses import dataclass, field
@@ -39,12 +40,21 @@ __all__ = [
     "cmd_scan",
     "COMMANDS",
     "SETTINGS",
+    "GROUP",
+    "LEGACY_GROUP",
+    "legacy_key",
+    "migrate_legacy_settings",
     "limit_hint",
 ]
 
 _REGISTERED = False
 
-GROUP = "containerPack"
+GROUP = "container_pack"
+#: Release 1.0.0 registered the same settings in the group "containerPack".  Each current key names
+#: its old key under "aliases" (Binary Ninja's property for deprecated keys), so registering the
+#: setting moves a value saved under the old key to the new one; :func:`migrate_legacy_settings`
+#: copies any value still left under an old key, so no saved setting is lost on upgrade.
+LEGACY_GROUP = "containerPack"
 TITLE = "Container Pack"
 MENU = "Container Pack\\"
 MIB = 1024 * 1024
@@ -56,6 +66,17 @@ MAX_NESTING = 3
 _NOT_PERSISTED = ["SettingsProjectScope", "SettingsResourceScope"]
 _LIMIT_TITLE = "Extraction limit (MiB)"
 _INPUT_TITLE = "Input size limit (MiB)"
+_EXEC_TITLE = "Restore executable bits"
+KEY_MAX_EXTRACT = GROUP + ".maxExtractMiB"
+KEY_MAX_INPUT = GROUP + ".maxInputMiB"
+KEY_FORMATS = GROUP + ".formats"
+KEY_RESTORE_EXEC = GROUP + ".restoreExecutableBits"
+_MAX_MIB = 1048576
+
+
+def legacy_key(key: str) -> str:
+    """The key release 1.0.0 used for the current setting *key* (``containerPack.<name>``)."""
+    return LEGACY_GROUP + key[len(GROUP):]
 _SCAN_COMMAND = "Container Pack > Scan for Embedded Containers"
 
 
@@ -66,23 +87,29 @@ def _setting(title: str, kind: str, default: Any, description: str, **extra: Any
 
 
 SETTINGS: Tuple[Tuple[str, Dict[str, Any]], ...] = (
-    ("containerPack.maxExtractMiB", _setting(
+    (KEY_MAX_EXTRACT, _setting(
         _LIMIT_TITLE, "number", DEFAULT_MAX_DECOMP // MIB,
         "Upper bound, per command, on decompressed data and (separately) on extracted data. Containers that "
         "would exceed it are stopped instead of being expanded. Everything is held in memory, so allow for "
         "about twice this much RAM. Android sparse images usually expand to 1-8 GiB.",
-        minValue=1, maxValue=1048576,
+        minValue=1, maxValue=_MAX_MIB, aliases=[legacy_key(KEY_MAX_EXTRACT)],
     )),
-    ("containerPack.maxInputMiB", _setting(
+    (KEY_MAX_INPUT, _setting(
         _INPUT_TITLE, "number", DEFAULT_MAX_INPUT_MIB,
         "Files larger than this are not read (the whole file is read into memory).",
-        minValue=1, maxValue=1048576,
+        minValue=1, maxValue=_MAX_MIB, aliases=[legacy_key(KEY_MAX_INPUT)],
     )),
-    ("containerPack.formats", _setting(
+    (KEY_FORMATS, _setting(
         "Formats", "array", list(registry.names()),
         "Container formats tried during detection, in a fixed order. An empty list enables all of them. "
         "Known formats: " + ", ".join(registry.names()) + ".",
-        sorted=False,
+        sorted=False, aliases=[legacy_key(KEY_FORMATS)],
+    )),
+    (KEY_RESTORE_EXEC, _setting(
+        _EXEC_TITLE, "boolean", False,
+        "On Linux and macOS, give extracted files the executable permission bits the container records. "
+        "Off by default: containers are untrusted input, so extracted files are not made executable "
+        "unless you ask for it. (Windows has no such bits.)",
     )),
 )
 
@@ -92,6 +119,7 @@ class Config:
     max_decomp: int = DEFAULT_MAX_DECOMP
     max_input: int = DEFAULT_MAX_INPUT_MIB * MIB
     formats: Tuple[str, ...] = registry.names()
+    restore_executable: bool = False
     warnings: Tuple[str, ...] = ()
 
 
@@ -115,18 +143,19 @@ def read_config() -> Config:
             value = int(value)
         except (TypeError, ValueError):
             value = default
-        return max(1, min(value, 1048576)) * MIB
+        return max(1, min(value, _MAX_MIB)) * MIB
 
     known = registry.names()
-    chosen = [name for name in get("containerPack.formats", "get_string_list", list(known)) if isinstance(name, str)]
+    chosen = [name for name in get(KEY_FORMATS, "get_string_list", list(known)) if isinstance(name, str)]
     unknown = [name for name in chosen if name not in known]
     if unknown:
         warnings.append("unknown formats ignored: " + ", ".join(unknown))
     formats = tuple(name for name in known if name in chosen) or known
     return Config(
-        max_decomp=mib("containerPack.maxExtractMiB", DEFAULT_MAX_DECOMP // MIB),
-        max_input=mib("containerPack.maxInputMiB", DEFAULT_MAX_INPUT_MIB),
+        max_decomp=mib(KEY_MAX_EXTRACT, DEFAULT_MAX_DECOMP // MIB),
+        max_input=mib(KEY_MAX_INPUT, DEFAULT_MAX_INPUT_MIB),
         formats=formats,
+        restore_executable=get(KEY_RESTORE_EXEC, "get_bool", False) is True,
         warnings=tuple(warnings),
     )
 
@@ -245,6 +274,7 @@ def _analyze(bv: Any, task: ContainerTask, base: int = 0,
     config = read_config()
     task.config = config
     _log_warnings(config)
+    adapter.migrate_state(bv)  # a summary stored by release 1.0.0 moves to the versioned state
     source = adapter.source_name(bv)
     task.progress = f"Container Pack: reading {source}..."
     if data is None:
@@ -432,7 +462,7 @@ def _write_all(task: ContainerTask, analysis: registry.Analysis, parent: str, fo
         return not task.cancelled_now()
 
     result = adapter.write_entries(analysis.entries, parent, folder, analysis.directories, source,
-                                   analysis.format.name, progress)
+                                   analysis.format.name, progress, executable=config.restore_executable)
     if nested is None or result.cancelled or depth >= MAX_NESTING:
         return result
     for entry, fmt in registry.nested([e for e in analysis.entries if e.ok], config.formats):
@@ -496,7 +526,7 @@ def _filter_entries(source: str, candidates: List[Tuple[int, Entry]],
         if not wanted or not wanted.strip():
             return None
         wanted = wanted.strip()
-        if wanted.lstrip("#").isdigit():
+        if wanted.lstrip("#").isdecimal():  # isdigit() also accepts digits int() rejects (superscripts)
             number = int(wanted.lstrip("#"))
             match = [item for item in candidates if item[0] == number]
             if not match:
@@ -551,7 +581,8 @@ def _extract_one_work(bv: Any, task: ContainerTask, base: int = 0, data: Optiona
     path = _text(binaryninja.get_save_filename_input("Save entry as", "", default))
     if not path:
         return
-    adapter.write_entry(entry, path)
+    config = task.config or read_config()
+    adapter.write_entry(entry, path, executable=config.restore_executable)
     _tell(title, f"Saved {entry.name} ({report.human_size(entry.size)}) to {os.path.abspath(path)}")
 
 
@@ -680,12 +711,93 @@ COMMANDS: Tuple[Tuple[str, str, Callable[[Any], Any]], ...] = (
 )
 
 
+_SETTERS = {"boolean": "set_bool", "number": "set_integer", "array": "set_string_list"}
+
+
+def _user_settings(settings: Any) -> Dict[str, Any]:
+    """The values saved in the user scope (the user's settings file); empty when unreadable."""
+    try:
+        raw = settings.serialize_settings(scope=binaryninja.SettingsScope.SettingsUserScope)
+        data = json.loads(raw) if raw else {}
+    except Exception:  # an older or failing core: nothing to migrate
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _stored(data: Dict[str, Any], key: str) -> Tuple[bool, Any]:
+    """``(found, value)`` of *key* in a flat or a group-nested settings document."""
+    if key in data:
+        return True, data[key]
+    node: Any = data
+    for part in key.split("."):
+        if not isinstance(node, dict) or part not in node:
+            return False, None
+        node = node[part]
+    return True, node
+
+
+def _migrated_value(props: Dict[str, Any], value: Any) -> Any:
+    """*value* converted for a setting with *props*, or ``None`` when it does not fit."""
+    kind = props["type"]
+    if kind == "boolean":
+        return value if isinstance(value, bool) else None
+    if kind == "array":
+        if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+            return None
+        return list(value)
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    return max(props["minValue"], min(props["maxValue"], int(value)))  # the clamping read_config applies
+
+
+def migrate_legacy_settings(settings: Any = None) -> List[str]:
+    """Carry user values saved under release 1.0.0's keys (``containerPack.<name>``) over to the current keys.
+
+    Binary Ninja normally does this itself through the "aliases" property;
+    this covers a value still left under an old key.  A value is copied
+    only when the current key has no user value yet, so running this again
+    changes nothing.  Values of the wrong type are skipped, numbers are
+    clamped to the setting's range, and no old entry is deleted.  Returns
+    the keys that were written.
+    """
+    if settings is None:
+        settings = Settings()
+    stored = _user_settings(settings)
+    written: List[str] = []
+    for key, props in SETTINGS:
+        if "aliases" not in props or _stored(stored, key)[0]:
+            continue  # a new setting, or the user already chose a value under the current key
+        found, value = _stored(stored, legacy_key(key))
+        if not found:
+            continue
+        value = _migrated_value(props, value)
+        if value is None:
+            binaryninja.log_warn(f"Container Pack: ignored the old setting {legacy_key(key)} (unexpected value)")
+            continue
+        try:
+            setter = getattr(settings, _SETTERS[props["type"]])
+            done = setter(key, value, scope=binaryninja.SettingsScope.SettingsUserScope)
+        except Exception:  # defensive: a settings backend failure must not stop the registration
+            done = False
+        if done:
+            written.append(key)
+    if written:
+        binaryninja.log_info(f"Container Pack: kept {len(written)} setting(s) saved by release 1.0.0 "
+                             f"({', '.join(written)})")
+    return written
+
+
 def _register_settings() -> None:
     settings = Settings()
     settings.register_group(GROUP, TITLE)
     for key, props in SETTINGS:
-        if not settings.register_setting(key, json.dumps(props)):
+        # Binary Ninja refuses a key that is already registered (a second copy of the plugin) without an
+        # error; only a key that is still missing afterwards is a real failure
+        if not settings.register_setting(key, json.dumps(props)) and not settings.contains(key):
             binaryninja.log_warn(f"Container Pack: could not register setting {key}")
+    migrate_legacy_settings(settings)
 
 
 def register() -> bool:

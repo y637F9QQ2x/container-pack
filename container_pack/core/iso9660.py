@@ -40,14 +40,14 @@ import datetime
 import struct
 from dataclasses import dataclass, field
 from types import MappingProxyType
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Callable, Dict, List, Optional, Set, Tuple
 
 from . import udf
 from .errors import LimitError, ParseError
-from .limits import DEFAULT_MAX_DECOMP, MAX_DEPTH, Budget, Collector, entry_cap, size_text
+from .limits import DEFAULT_MAX_DECOMP, MAX_DEPTH, Budget, Collector, check_cancelled, entry_cap, size_text
 from .model import Entry, EntryList
 from .names import join
-from .reader import as_bytes
+from .reader import as_bytes, find
 
 __all__ = ["NAME", "TITLE", "detect", "extract", "info", "Volume", "read_volumes", "parse_path_table",
            "RAW_LAYOUTS", "boot_entries"]
@@ -220,12 +220,14 @@ def _sessions(data: bytes) -> List[_Session]:
     position = (FIRST_DESCRIPTOR + 1) * SECTOR
     marker = bytes([VD_PRIMARY]) + STANDARD_ID + b"\x01"
     while len(sessions) < MAX_SESSIONS:
-        hit = data.find(marker, position)
+        hit = find(data, marker, position)  # windowed: no single search over the whole image
         if hit < 0:
             break
-        position = hit + 1
-        if hit % SECTOR:
+        check_cancelled()
+        if hit % SECTOR:  # descriptors are sector-aligned: nothing before the next sector can be one
+            position = (hit // SECTOR + 1) * SECTOR
             continue
+        position = hit + 1
         sector = hit // SECTOR
         if sector <= sessions[-1].sector + MAX_DESCRIPTORS // 16:
             continue
@@ -389,7 +391,9 @@ def _symlink_target(chunks: List[bytes]) -> str:
     return "/" + target if absolute else target
 
 
-def _rock_ridge(data: bytes, volume: Volume, area: bytes) -> _RockRidge:
+def _rock_ridge(data: bytes, volume: Volume, area: bytes,
+                charge: Optional[Callable[[int], bool]] = None) -> _RockRidge:
+    """Rock Ridge fields of one record; a continuation area is followed only while *charge* accepts its size."""
     name_parts: List[bytes] = []
     link_parts: List[bytes] = []
     have_name = have_link = relocated = False
@@ -410,10 +414,10 @@ def _rock_ridge(data: bytes, volume: Volume, area: bytes) -> _RockRidge:
             if signature == b"ST":
                 break
             if signature == b"CE" and len(body) >= 24:
-                if hops < MAX_CE_HOPS:
+                start = _u32(body, 0) * volume.block_size + _u32(body, 8)
+                size = min(_u32(body, 16), MAX_CE_LENGTH)
+                if hops < MAX_CE_HOPS and (charge is None or charge(size)):
                     hops += 1
-                    start = _u32(body, 0) * volume.block_size + _u32(body, 8)
-                    size = min(_u32(body, 16), MAX_CE_LENGTH)
                     if start < len(data):
                         areas.append(data[start:start + size])
             elif signature == b"NM" and body:
@@ -462,45 +466,75 @@ class _Walker:
         self.dry = dry
         self.files = 0  # files, links and special files seen
         self.extents: Dict[int, int] = {}  # extent -> size of every file seen (for El Torito sizes)
+        # Directory and continuation-area bytes parsed so far.  A valid image's directory extents and CE
+        # areas are disjoint, so a walk parses at most about twice the image; overlapping ones are cut off.
+        self.work = 0
+        self.work_limit = 4 * len(data) + (1 << 20)
 
-    def _pieces(self, part: _Record) -> List[Tuple[int, int]]:
-        """``(offset, length)`` runs of one extent (extended attribute record skipped, interleaving undone)."""
+    def _charge(self, count: int) -> bool:
+        """Count *count* more parsed bytes; false once the walk has parsed more than the image can justify."""
+        self.work += count
+        return self.work <= self.work_limit
+
+    def _shape(self, part: _Record) -> Tuple[int, int, int, int]:
+        """``(start, unit, stride, runs)`` of one extent (extended attribute record skipped).
+
+        A plain extent is one run of ``part.size`` bytes (``unit`` 0); an
+        interleaved one is ``runs`` units of ``unit`` bytes, ``stride`` bytes
+        apart, the last one holding what is left.
+        """
         block = self.volume.block_size
         start = (part.extent + part.xar) * block
         if not part.unit_size and not part.gap:
-            return [(start, part.size)]
+            return start, 0, 0, 1
         if not part.unit_size:
             raise ParseError("interleaved file with a zero file unit size")
         unit = part.unit_size * block
-        stride = (part.unit_size + part.gap) * block
-        runs = []
-        remaining = part.size
-        position = start
-        while remaining > 0:
-            take = min(unit, remaining)
-            runs.append((position, take))
-            remaining -= take
-            position += stride
-            if len(runs) > (1 << 20):
-                raise ParseError("interleaved file has too many units")
-        return runs
+        count = -(-part.size // unit)
+        if count > (1 << 20):
+            raise ParseError("interleaved file has too many units")
+        return start, unit, (part.unit_size + part.gap) * block, count
+
+    @staticmethod
+    def _run(part: _Record, shape: Tuple[int, int, int, int], index: int) -> Tuple[int, int]:
+        """``(offset, length)`` of run *index* of an extent."""
+        start, unit, stride, count = shape
+        if not unit:
+            return start, part.size
+        return start + index * stride, unit if index < count - 1 else part.size - (count - 1) * unit
+
+    def _first_bad_run(self, part: _Record, shape: Tuple[int, int, int, int]) -> Optional[Tuple[int, int]]:
+        """The first run of an extent that ends past the image, found without listing the runs."""
+        start, unit, stride, count = shape
+        total = len(self.data)
+        if count == 0:
+            return None
+        if unit and count > 1:
+            # runs before the last are unit bytes long and start stride bytes apart: the first one that
+            # ends past the image is found arithmetically
+            first = 0 if start + unit > total else (total - start - unit) // stride + 1
+            if first < count - 1:
+                return self._run(part, shape, first)
+        offset, length = self._run(part, shape, count - 1)
+        return (offset, length) if offset + length > total else None
 
     def _file(self, name: str, parts: List[_Record], mode: Optional[int] = None) -> None:
         if self.dry:
             self.files += 1
             return
-        runs: List[Tuple[int, int]] = []
         try:
-            for part in parts:
-                runs.extend(self._pieces(part))
+            shapes = [self._shape(part) for part in parts]
         except ParseError as exc:
             self.sink.fail(name, str(exc))
             return
-        for start, length in runs:  # validate every run before trusting the sizes
-            if start > len(self.data) or length > len(self.data) - start:
+        for part, shape in zip(parts, shapes):  # validate every run before trusting the sizes
+            bad = self._first_bad_run(part, shape)
+            if bad is not None:
+                start, length = bad
                 self.sink.fail(name, f"file data at {start:#x} (+{length:#x}) runs past the end of the image")
                 return
-        self.sink.budget.require_output(sum(length for _start, length in runs), name)
+        self.sink.budget.require_output(sum(part.size for part in parts), name)
+        runs = [self._run(part, shape, index) for part, shape in zip(parts, shapes) for index in range(shape[3])]
         blob = b"".join(self.data[start:start + length] for start, length in runs)
         offset = runs[0][0] if len(runs) == 1 else None
         notes = []
@@ -518,10 +552,13 @@ class _Walker:
         subdirs: List[Tuple[int, int, str]] = []
         pending_name = ""
         pending: List[_Record] = []
-        for record in records:
+        for index, record in enumerate(records):
+            if not index & 0xFFF:
+                check_cancelled()
             if record.name in (b"\x00", b"\x01") or record.flags & FLAG_ASSOCIATED:
                 continue
-            rr = _rock_ridge(self.data, self.volume, record.system_use[self.skip:]) if self.rock_ridge else _RockRidge()
+            rr = (_rock_ridge(self.data, self.volume, record.system_use[self.skip:], self._charge)
+                  if self.rock_ridge else _RockRidge())
             if rr.relocated:
                 continue  # reachable through its CL placeholder
             name = rr.name or _iso_name(record.name, self.volume.joliet, self.volume.enhanced) or "_"
@@ -573,12 +610,22 @@ class _Walker:
         if not self.dry:
             self.sink.fail((path or "") + "/", problem)
 
+    def _directory_charged(self, path: str, extent: int, size: int) -> bool:
+        """Poll for cancellation and count a directory's bytes; false (with a problem noted) to stop the walk."""
+        check_cancelled()
+        if self._charge(max(0, min(size, len(self.data) - extent * self.volume.block_size))):
+            return True
+        self._problem(path, "directories overlap: more directory data than the image holds; the walk stopped")
+        return False
+
     def walk_tree(self) -> None:
         volume = self.volume
         visited: Set[int] = {volume.root_extent}
         stack: List[Tuple[int, int, str, int]] = [(volume.root_extent, volume.root_size, "", 0)]
         while stack:
             extent, size, path, depth = stack.pop()
+            if not self._directory_charged(path, extent, size):
+                break
             records, problem = _read_directory(self.data, volume, extent, size)
             if problem:
                 self._problem(path, problem)
@@ -603,6 +650,8 @@ class _Walker:
             if size is None:
                 self._problem(path, "directory extent lies outside the image")
                 continue
+            if not self._directory_charged(path, extent, size):
+                break
             records, problem = _read_directory(self.data, self.volume, extent, size)
             if problem:
                 self._problem(path, problem)

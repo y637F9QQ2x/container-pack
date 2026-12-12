@@ -31,12 +31,17 @@ def normalize(name: str, backslash: bool = False) -> str:
 
 
 def printable(text: str, limit: int = 256) -> str:
-    """A short, single-line, control-character-free rendering of *text* for notes."""
+    """A short, single-line, control-character-free rendering of *text* for notes.
+
+    Lone surrogates (which strict UTF-8 encoders reject) are escaped too.
+    """
     out = []
     for char in text[:limit]:
         code = ord(char)
         if code < 0x20 or 0x7F <= code < 0xA0:
             out.append(f"\\x{code:02x}")
+        elif 0xD800 <= code <= 0xDFFF:
+            out.append(f"\\u{code:04x}")
         else:
             out.append(char)
     if len(text) > limit:

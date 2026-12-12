@@ -1,9 +1,10 @@
 """Binary Ninja side of Container Pack.
 
 Converts a ``BinaryView`` into the bytes the core parsers consume and applies
-their results back: a Markdown report, a metadata summary, comments and tags
-at entry offsets, extracted files (with a manifest) on disk, and entries
-opened in a new tab.  All parsing happens in :mod:`.core`.
+their results back: a Markdown report, a metadata summary (the versioned
+per-view state), comments and tags at entry offsets, extracted files (with a
+manifest) on disk, and entries opened in a new tab.  All parsing happens in
+:mod:`.core`.
 """
 
 from __future__ import annotations
@@ -18,13 +19,18 @@ from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 import binaryninja
 
 from .core import outpaths, registry, report
-from .core.limits import size_text
+from .core.limits import check_cancelled, size_text
 from .core.model import Entry
 from .core.names import printable
 
 __all__ = [
     "AdapterError",
-    "METADATA_KEY",
+    "STATE_KEY",
+    "STATE_FORMAT",
+    "STATE_VERSION",
+    "LEGACY_SUMMARY_KEY",
+    "load_summary",
+    "migrate_state",
     "COMMENT_PREFIX",
     "TAG_TYPE",
     "MANIFEST_NAME",
@@ -47,11 +53,23 @@ __all__ = [
     "open_entry",
 ]
 
-METADATA_KEY = "container_pack.summary"
+#: Metadata key of the per-view state: a JSON text
+#: ``{"format": STATE_FORMAT, "version": STATE_VERSION, "summary": {...}}``.
+STATE_KEY = "container_pack.state"
+STATE_FORMAT = "container-pack-state"
+STATE_VERSION = 1
+#: Release 1.0.0 kept the bare summary dictionary under this key; it is still read, moved to
+#: :data:`STATE_KEY` by :func:`migrate_state` and removed when a new summary is stored.
+LEGACY_SUMMARY_KEY = "container_pack.summary"
+#: Summary fields and their types (anything else in stored data is dropped).
+_SUMMARY_FIELDS = (("format", str), ("entries", int), ("errors", int), ("bytes", int), ("offset", int),
+                   ("problem", str))
 COMMENT_PREFIX = "[Container Pack] "
 TAG_TYPE = "Container entry"
 TAG_ICON = "\U0001F4E6"
 MANIFEST_NAME = "_container_pack_manifest.json"
+#: Whether files have POSIX permission bits here (Linux, macOS); Windows has no executable bit.
+_POSIX = os.name != "nt"
 #: ``(done, total)`` progress callback for long writes; returning ``False`` stops the work.
 Progress = Callable[[int, int], bool]
 
@@ -166,14 +184,18 @@ def annotate(bv: "binaryninja.BinaryView", analysis: registry.Analysis) -> Annot
     Running it again replaces what an earlier run placed at those offsets
     (its comment lines and its ``Container entry`` tags) instead of adding
     duplicates; the user's own comment lines and other tags are kept.
-    Several entries starting at one offset all get their line and tag.
+    Several entries starting at one offset all get their line and tag; each
+    address's comment is written once.  Polls for cancellation (see
+    :func:`.core.limits.cancellation`).
     """
     result = AnnotateResult(view_type=str(getattr(bv, "view_type", "") or "this"))
     title = analysis.format.title
-    refreshed = set()  # addresses whose earlier annotations this run already removed
     with bv.undoable_transaction():
         tags = _tag_type(bv)
-        for entry in analysis.entries:
+        labels: Dict[int, List[str]] = {}  # address -> labels of the entries starting there, in order
+        for index, entry in enumerate(analysis.entries):
+            if not index & 0x3FF:  # every 1024 entries
+                check_cancelled()
             if not entry.ok:
                 result.unreadable += 1
                 continue
@@ -184,27 +206,125 @@ def annotate(bv: "binaryninja.BinaryView", analysis: registry.Analysis) -> Annot
             if address is None:
                 result.unmapped += 1
                 continue
-            label = f"{title} entry {printable(entry.name, 200)} ({report.human_size(entry.size)})"
-            lines = [line for line in (bv.get_comment_at(address) or "").split("\n") if line]
-            if address not in refreshed:
-                refreshed.add(address)
-                lines = [line for line in lines if not line.startswith(COMMENT_PREFIX)]  # the user's lines stay
-                if tags:
-                    _remove_entry_tags(bv, address)
-            bv.set_comment_at(address, "\n".join(lines + [COMMENT_PREFIX + label]))
-            if tags:
-                bv.add_tag(address, TAG_TYPE, label, True)
+            labels.setdefault(address, []).append(
+                f"{title} entry {printable(entry.name, 200)} ({report.human_size(entry.size)})")
             result.placed += 1
+        for index, (address, placed) in enumerate(labels.items()):
+            if not index & 0xFF:  # every 256 addresses
+                check_cancelled()
+            # the user's lines stay; what an earlier run placed here is replaced
+            user = [line for line in (bv.get_comment_at(address) or "").split("\n")
+                    if line and not line.startswith(COMMENT_PREFIX)]
+            if tags:
+                _remove_entry_tags(bv, address)
+            bv.set_comment_at(address, "\n".join(user + [COMMENT_PREFIX + label for label in placed]))
+            if tags:
+                for label in placed:
+                    bv.add_tag(address, TAG_TYPE, label, True)
     return result
 
 
-def store_summary(bv: "binaryninja.BinaryView", analysis: registry.Analysis) -> None:
-    """Keep a summary under :data:`METADATA_KEY` without marking the database as modified."""
-    summary = report.summary(analysis)
+def _clean_summary(value: object) -> Optional[Dict[str, object]]:
+    """The known summary fields of *value* with the right types, or ``None`` when it is no summary."""
+    if not isinstance(value, dict):
+        return None
+    clean: Dict[str, object] = {}
+    for name, kind in _SUMMARY_FIELDS:
+        item = value.get(name)
+        if isinstance(item, kind) and not isinstance(item, bool):
+            clean[name] = item
+    return clean if "format" in clean else None
+
+
+def _query(bv: "binaryninja.BinaryView", key: str) -> object:
+    """The metadata under *key*, or ``None`` when it is absent or unreadable."""
     try:
-        bv.store_metadata(METADATA_KEY, summary, binaryninja.MetadataStoreFlag.MetadataStorePersistent)
+        return bv.query_metadata(key)
+    except Exception:  # KeyError when absent
+        return None
+
+
+def _read_state(raw: object) -> Tuple[Optional[Dict[str, object]], int]:
+    """``(summary, format version)`` of a stored state.
+
+    Missing, corrupt or foreign data gives ``(None, 0)``; a state written by
+    a newer format version gives ``(None, version)`` (its layout is unknown).
+    """
+    if not isinstance(raw, str):
+        return None, 0
+    try:
+        state = json.loads(raw)
+    except (ValueError, RecursionError):
+        return None, 0
+    if not isinstance(state, dict) or state.get("format") != STATE_FORMAT:
+        return None, 0
+    version = state.get("version")
+    if not isinstance(version, int) or isinstance(version, bool) or version < 1:
+        return None, 0
+    if version > STATE_VERSION:
+        return None, version
+    return _clean_summary(state.get("summary")), version
+
+
+def _drop(bv: "binaryninja.BinaryView", key: str) -> None:
+    try:
+        bv.remove_metadata(key)
+    except Exception:  # not stored
+        pass
+
+
+def _write_state(bv: "binaryninja.BinaryView", summary: Dict[str, object]) -> None:
+    text = json.dumps({"format": STATE_FORMAT, "version": STATE_VERSION, "summary": summary},
+                      separators=(",", ":"))
+    try:
+        bv.store_metadata(STATE_KEY, text, binaryninja.MetadataStoreFlag.MetadataStorePersistent)
     except (TypeError, AttributeError):  # pragma: no cover - Binary Ninja before MetadataStoreFlag
-        bv.store_metadata(METADATA_KEY, summary, isAuto=True)
+        bv.store_metadata(STATE_KEY, text, isAuto=True)
+
+
+def load_summary(bv: "binaryninja.BinaryView") -> Optional[Dict[str, object]]:
+    """The stored summary of *bv*: the current state, else what release 1.0.0 stored; ``None`` when there is none.
+
+    Corrupt data and a state written by a newer version are ignored, never raised.
+    """
+    summary, version = _read_state(_query(bv, STATE_KEY))
+    if summary is not None or version:
+        return summary
+    return _clean_summary(_query(bv, LEGACY_SUMMARY_KEY))
+
+
+def migrate_state(bv: "binaryninja.BinaryView") -> bool:
+    """Move a summary stored by release 1.0.0 (:data:`LEGACY_SUMMARY_KEY`) to the versioned :data:`STATE_KEY`.
+
+    Runs before every command; it changes nothing when there is a current
+    state already or no readable old summary (corrupt old data is left
+    where it is).  Returns whether a summary was moved.
+    """
+    raw = _query(bv, STATE_KEY)
+    if raw is not None:
+        return False
+    summary = _clean_summary(_query(bv, LEGACY_SUMMARY_KEY))
+    if summary is None:
+        return False
+    _write_state(bv, summary)
+    _drop(bv, LEGACY_SUMMARY_KEY)
+    return True
+
+
+def store_summary(bv: "binaryninja.BinaryView", analysis: registry.Analysis) -> bool:
+    """Keep a summary under :data:`STATE_KEY` without marking the database as modified.
+
+    A state written by a newer version of Container Pack is left alone (and
+    ``False`` returned) so that version does not lose data it understands.
+    """
+    _summary, version = _read_state(_query(bv, STATE_KEY))
+    if version > STATE_VERSION:
+        binaryninja.log_warn(f"Container Pack: the stored state of this view has format version {version}, "
+                             f"written by a newer version of Container Pack; it was not replaced")
+        return False
+    _write_state(bv, dict(report.summary(analysis)))
+    _drop(bv, LEGACY_SUMMARY_KEY)
+    return True
 
 
 def show_report(bv: "binaryninja.BinaryView", source: str, analysis: registry.Analysis, hint: str = "",
@@ -257,9 +377,11 @@ def _inside(root: str, path: str) -> bool:
         return False
 
 
-def _apply_metadata(path: str, entry: Entry) -> None:
+def _apply_metadata(path: str, entry: Entry, executable: bool = False) -> None:
+    """Apply the entry's modification time and, only when *executable* is set (an opt-in setting), its
+    executable permission bits (POSIX only: the containers are untrusted input)."""
     try:
-        if entry.mode is not None and entry.mode & 0o111 and os.name != "nt":
+        if executable and _POSIX and entry.mode is not None and entry.mode & 0o111:
             os.chmod(path, os.stat(path).st_mode | (entry.mode & 0o111))
         if entry.mtime is not None:
             os.utime(path, (entry.mtime, entry.mtime))
@@ -282,7 +404,7 @@ def _make_directories(root: str, directories: Sequence[Tuple[str, Optional[float
         if not relative:
             continue
         destination = os.path.join(root, *relative.split("/"))
-        key = relative.lower()
+        key = outpaths.path_key(relative)
         try:
             os.makedirs(destination, exist_ok=True)
             if not _inside(root, os.path.realpath(destination)):
@@ -314,13 +436,13 @@ def apply_directory_times(result: WriteResult) -> None:
 
 def write_entries(entries: Sequence[Entry], parent: str, folder: str,
                   directories: Sequence[Tuple[str, Optional[float]]] = (), source: str = "", fmt: str = "",
-                  progress: Optional[Progress] = None) -> WriteResult:
+                  progress: Optional[Progress] = None, executable: bool = False) -> WriteResult:
     """Write every extracted entry below a fresh ``parent/folder.extracted`` directory, plus a manifest.
 
     Empty directories recorded by the container are created, modification
-    times (and executable bits on POSIX) are applied where the container
-    records them, and ``_container_pack_manifest.json`` maps every entry to
-    the file written for it.
+    times are applied where the container records them (executable bits too
+    on POSIX, but only with *executable*), and ``_container_pack_manifest.json``
+    maps every entry to the file written for it.
     """
     target = unique_directory(parent, folder + ".extracted")
     root = os.path.realpath(target)
@@ -345,7 +467,7 @@ def write_entries(entries: Sequence[Entry], parent: str, folder: str,
                 continue
             with open(destination, "xb") as handle:
                 handle.write(entry.data)
-            _apply_metadata(destination, entry)
+            _apply_metadata(destination, entry, executable)
             result.written += 1
             written_paths[id(entry)] = relative
             if relative != entry.name:
@@ -373,7 +495,8 @@ def write_entries(entries: Sequence[Entry], parent: str, folder: str,
                 "directories": [d for d, _t in directories], "cancelled": result.cancelled}
     manifest_path = os.path.join(root, *manifest_rel.split("/"))
     try:
-        with open(manifest_path, "x", encoding="utf-8") as handle:
+        # backslashreplace: a name holding a lone surrogate must not abort the manifest half-written
+        with open(manifest_path, "x", encoding="utf-8", errors="backslashreplace") as handle:
             json.dump(manifest, handle, indent=1, ensure_ascii=False)
         result.manifest = manifest_path
     except OSError as exc:
@@ -381,14 +504,14 @@ def write_entries(entries: Sequence[Entry], parent: str, folder: str,
     return result
 
 
-def write_entry(entry: Entry, path: str) -> None:
+def write_entry(entry: Entry, path: str, executable: bool = False) -> None:
     """Save one entry's bytes to *path* (chosen by the user in a save dialog)."""
     try:
         with open(path, "wb") as handle:
             handle.write(entry.data)
     except OSError as exc:
         raise AdapterError(f"could not write {path}: {exc}") from None
-    _apply_metadata(path, entry)
+    _apply_metadata(path, entry, executable)
 
 
 def _temporary_copy(entry: Entry) -> str:
@@ -407,6 +530,8 @@ def open_entry(entry: Entry, with_options: bool = False) -> Tuple[str, bool]:
     the file is only written.
     """
     path = _temporary_copy(entry)
+    if not binaryninja.core_ui_enabled():  # headless: never load the Qt-backed UI module
+        return path, False
     try:
         from binaryninjaui import UIContext  # type: ignore[import-not-found]
     except ImportError:

@@ -21,7 +21,7 @@ from typing import Any, Dict, Optional, Sequence, Tuple
 from . import inflate as _inflate64
 from . import lz as _lz
 from . import zstd as _pure_zstd
-from .errors import LimitError, OutputOverflow, ParseError
+from .errors import Cancelled, LimitError, OutputOverflow, ParseError
 from .limits import Budget, size_text
 
 try:  # pragma: no cover - bz2 is present in every supported CPython build
@@ -218,6 +218,8 @@ def _pure(decoder: Any, blob: bytes, max_out: int, budget: Budget, what: str) ->
     cap = _cap(max_out, budget)
     try:
         result = decoder(blob, cap)
+    except Cancelled:
+        raise
     except OutputOverflow:
         _overflow(what, max_out, budget)
         raise  # pragma: no cover - _overflow always raises

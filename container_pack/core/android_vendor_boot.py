@@ -1,8 +1,9 @@
 """Android vendor boot images (``vendor_boot.img``), header versions 3 and 4.
 
-Reference: AOSP ``system/tools/mkbootimg/include/bootimg/bootimg.h``
-(``vendor_boot_img_hdr_v3``/``_v4``, ``vendor_ramdisk_table_entry_v4``) and
-the section layout computed by ``unpack_bootimg.py``.  The header is
+The layout is the one the Android Open Source Project documents
+(``vendor_boot_img_hdr_v3``/``_v4`` and ``vendor_ramdisk_table_entry_v4`` in
+``bootimg.h``, and the "Vendor boot partitions" page of source.android.com);
+no AOSP code is used.  The header is
 followed, each part page-aligned, by the vendor ramdisk section, the DTB
 and (v4) the vendor ramdisk table and the bootconfig section.  In v4 the
 vendor ramdisk section is a concatenation of ramdisk fragments described by

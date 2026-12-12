@@ -1,7 +1,10 @@
 """SquashFS images: version 4.0 (little-endian ``hsqs``) and the legacy 2.x/3.x formats in either byte order.
 
-Reference: Linux ``fs/squashfs/squashfs_fs.h`` and squashfs-tools
-(``unsquash-2.c``, ``unsquash-3.c``, ``squashfs_compat.h``).  The superblock
+The on-disk layout is the one documented by the Linux kernel
+(``Documentation/filesystems/squashfs.rst`` and the structure definitions of
+``fs/squashfs/squashfs_fs.h``) and by squashfs-tools for the 2.x and 3.x
+formats; this is an independent reader and contains no code from either
+project.  The superblock
 locates the inode, directory and fragment tables.  Tables are sequences of
 metadata blocks (16-bit header: bit 15 = stored uncompressed, low 15 bits =
 size, at most 8 KiB uncompressed); inodes and directory listings may
@@ -16,7 +19,7 @@ packed in a fragment block.
 * 3.x and 2.x images (``hsqs`` little-endian or ``sqsh`` big-endian, as on
   MIPS-BE routers) use gzip.  Their inode, directory and fragment records
   are bit-packed structures whose layout depends on the byte order; they are
-  decoded field by field from the bit positions squashfs-tools uses.  Blocks
+  decoded field by field at the documented bit positions.  Blocks
   that are not zlib streams but start like an LZMA stream (the vendor LZMA
   variants of the 2.6-kernel era) are tried as LZMA.  SquashFS 1.x is
   recognised but not supported.
@@ -37,7 +40,7 @@ from typing import Dict, Iterator, List, Optional, Set, Tuple
 
 from . import decompress
 from .errors import LimitError, ParseError
-from .limits import DEFAULT_MAX_DECOMP, MAX_DEPTH, MAX_ENTRIES, Budget, Collector, size_text
+from .limits import DEFAULT_MAX_DECOMP, MAX_DEPTH, MAX_ENTRIES, Budget, Collector, check_cancelled, size_text
 from .model import Entry
 from .names import join
 from .reader import as_bytes
@@ -540,6 +543,7 @@ def _walk(image: _Image, sink: Collector) -> None:
         raise ParseError("root inode is not a directory")
     visited: Set[int] = {root_ref}
     stack: List[Tuple[Iterator[Tuple[str, int]], str, int]] = [(iter(image.listing(root)), "", 0)]
+    processed = 0  # listing entries handled: a valid image has one per file or directory
     while stack:
         children, prefix, depth = stack[-1]
         try:
@@ -547,12 +551,19 @@ def _walk(image: _Image, sink: Collector) -> None:
         except StopIteration:
             stack.pop()
             continue
+        processed += 1
+        if not processed & 0xFFF:
+            check_cancelled()
+        if processed > 4 * MAX_ENTRIES:
+            sink.fail(prefix + "/", "directory listings repeat entries more than a valid image can; "
+                      "the walk stopped")
+            break
+        if ref in visited:  # only directories already walked are in it, and an inode always parses the same
+            continue
         path = join(prefix, name)
         try:
             node = image.inode(ref)
             if node.kind in _DIRS:
-                if ref in visited:
-                    continue
                 if depth + 1 > MAX_DEPTH:
                     sink.fail(path + "/", f"directory nesting deeper than {MAX_DEPTH} levels")
                     continue

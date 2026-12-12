@@ -1,10 +1,11 @@
 """7-Zip (``.7z``) archives.
 
-Reference: 7-Zip ``DOC/7zFormat.txt``, ``CPP/7zip/Archive/7z/7zIn.cpp`` and
-the C SDK (``7zArcIn.c``, ``7zDec.c``).  The 32-byte signature header points
-at the next header (CRC-checked).  That header is either a plain
-``kHeader`` or a ``kEncodedHeader`` whose streams info describes a
-compressed (and possibly encrypted, ``-mhe=on``) copy of the real header.
+Written from the public 7z format documentation of the LZMA SDK
+(``DOC/7zFormat.txt`` and ``DOC/Methods.txt``, public domain).  The 32-byte
+signature header points at the next header (CRC-checked).  That header is
+either a plain ``kHeader`` or a ``kEncodedHeader`` whose streams info
+describes a compressed (and possibly encrypted, ``-mhe=on``) copy of the real
+header.
 
 A folder is a small graph of coders: each coder has one output and one or
 more inputs, which are either packed streams or other coders' outputs.  The
@@ -12,14 +13,16 @@ graph is evaluated recursively from the folder's single unbound output, so
 any combination works -- including BCJ2's four inputs and filters in front
 of any coder.
 
-Supported coders: Copy, LZMA, LZMA2, Deflate, Deflate64, BZip2, PPMd (variant
-H), BCJ2, the branch converters BCJ (x86), PPC, IA64, ARM, ARMT, ARM64,
-RISC-V and SPARC, Delta, SWAP2/SWAP4 and 7zAES (AES-256-CBC with the
-SHA-256 key derivation; a password must be supplied).  Decompressed bytes
-are charged to the budget once; size-preserving filters and decryption are
-not charged again.  LZMA dictionaries and the PPMd model size are bounded
-so a forged header cannot make the decoder allocate gigabytes.  Packed
-stream, folder and file CRC-32s are verified; mismatches are noted.
+Supported coders: Copy, LZMA, LZMA2, Deflate, Deflate64, BZip2, BCJ2, the
+branch converters BCJ (x86), PPC, IA64, ARM, ARMT and SPARC, Delta,
+SWAP2/SWAP4 and 7zAES (AES-256-CBC with the SHA-256 key derivation; a
+password must be supplied).  PPMd and the ARM64 and RISC-V filters are
+listed but not decoded: no public specification defines them apart from
+their reference source code, which this plugin does not copy.  Decompressed
+bytes are charged to the budget once; size-preserving filters and
+decryption are not charged again.  LZMA dictionaries are bounded so a forged
+header cannot make the decoder allocate gigabytes.  Packed stream, folder
+and file CRC-32s are verified; mismatches are noted.
 """
 
 from __future__ import annotations
@@ -32,9 +35,9 @@ from itertools import accumulate
 from types import MappingProxyType
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
-from . import aes, decompress, filters, ppmd
+from . import aes, decompress, filters
 from .errors import LimitError, ParseError, PasswordRequired
-from .limits import DEFAULT_MAX_DECOMP, MAX_ENTRIES, Budget, Collector
+from .limits import DEFAULT_MAX_DECOMP, MAX_ENTRIES, Budget, Collector, check_cancelled
 from .model import Entry
 from .names import normalize, printable, utf16le
 from .reader import ByteReader, as_bytes, take
@@ -223,14 +226,21 @@ class _Streams:
     counts: List[int] = field(default_factory=list)
     sizes: List[int] = field(default_factory=list)
     crcs: List[Optional[int]] = field(default_factory=list)
+    #: Prefix sums computed once (by :meth:`pack_streams`, after parsing): the first packed stream of
+    #: every folder, and the start of every packed stream relative to ``pack_pos``.
+    _first: List[int] = field(default_factory=list, repr=False, compare=False)
+    _starts: List[int] = field(default_factory=list, repr=False, compare=False)
 
     def pack_streams(self, folder_index: int) -> List[Tuple[int, int, Optional[int]]]:
         """``(absolute offset, size, crc)`` of every packed stream a folder reads."""
-        first = sum(len(f.packed) for f in self.folders[:folder_index])
+        if len(self._first) != len(self.folders) + 1:
+            self._first = [0] + list(accumulate(len(f.packed) for f in self.folders))
+            self._starts = [0] + list(accumulate(self.pack_sizes))
+        first = self._first[folder_index]
         count = len(self.folders[folder_index].packed)
         if first + count > len(self.pack_sizes):
             raise ParseError(f"folder {folder_index} has no packed stream")
-        starts = [0] + list(accumulate(self.pack_sizes[:first + count]))
+        starts = self._starts
         base = SIGNATURE_HEADER_SIZE + self.pack_pos
         return [(base + starts[first + k], self.pack_sizes[first + k],
                  self.pack_crcs[first + k] if first + k < len(self.pack_crcs) else None) for k in range(count)]
@@ -380,9 +390,15 @@ def _read_streams(reader: _Reader) -> _Streams:
     kind = reader.number()
     if kind == K_PACK_INFO:
         streams.pack_pos = reader.number()
-        count = reader.num(reader.remaining, "packed streams")
+        # each size takes at least one byte; 4x the entry limit leaves room for BCJ2's 4 streams per folder
+        count = reader.num(min(4 * MAX_ENTRIES, reader.remaining), "packed streams")
         reader.wait(K_SIZE)
-        streams.pack_sizes = [reader.number() for _ in range(count)]
+        pack_sizes: List[int] = []
+        for index in range(count):
+            if not index & 0xFFF:
+                check_cancelled()
+            pack_sizes.append(reader.number())
+        streams.pack_sizes = pack_sizes
         while True:
             sub = reader.number()
             if sub == K_END:
@@ -394,10 +410,16 @@ def _read_streams(reader: _Reader) -> _Streams:
         kind = reader.number()
     if kind == K_UNPACK_INFO:
         reader.wait(K_FOLDER)
-        count = reader.num(reader.remaining, "folders")
+        # a folder takes at least two header bytes (number of coders and the first coder's flags)
+        count = reader.num(min(MAX_ENTRIES, reader.remaining // 2), "folders")
         if reader.u8():
             raise ParseError("external folder definitions are not supported")
-        streams.folders = [_read_folder(reader) for _ in range(count)]
+        folders: List[_Folder] = []
+        for index in range(count):
+            if not index & 0xFFF:
+                check_cancelled()
+            folders.append(_read_folder(reader))
+        streams.folders = folders
         reader.wait(K_CODERS_UNPACK_SIZE)
         for folder in streams.folders:
             folder.unpack_sizes = [reader.number() for _ in folder.coders]
@@ -564,8 +586,8 @@ def _start(coder: _Coder) -> int:
     return 0
 
 
-_SUPPORTED = frozenset([M_COPY, M_LZMA, M_LZMA2, M_DEFLATE, M_DEFLATE64, M_BZIP2, M_PPMD, M_AES, M_BCJ2, M_DELTA,
-                        M_ARM64, M_RISCV, M_SWAP2, M_SWAP4]) | frozenset(_LIBLZMA_FILTERS)
+_SUPPORTED = frozenset([M_COPY, M_LZMA, M_LZMA2, M_DEFLATE, M_DEFLATE64, M_BZIP2, M_AES, M_BCJ2, M_DELTA,
+                        M_SWAP2, M_SWAP4]) | frozenset(_LIBLZMA_FILTERS)
 
 
 def _validate(coder: _Coder) -> None:
@@ -578,7 +600,7 @@ def _validate(coder: _Coder) -> None:
         raise ParseError(f"{method_name(method)} coder with {coder.num_in} inputs is not supported")
     if method == M_DELTA and len(coder.props) != 1:
         raise ParseError("invalid Delta properties")
-    if (method in _LIBLZMA_FILTERS or method in (M_ARM64, M_RISCV)) and len(coder.props) not in (0, 4):
+    if method in _LIBLZMA_FILTERS and len(coder.props) not in (0, 4):
         raise ParseError(f"invalid {method_name(method)} properties")
     if method == M_LZMA:
         decompress.lzma1_options(coder.props, 4096)
@@ -586,8 +608,6 @@ def _validate(coder: _Coder) -> None:
         if len(coder.props) != 1:
             raise ParseError("invalid LZMA2 properties")
         decompress.lzma2_options(coder.props[0], 4096)
-    elif method == M_PPMD:
-        ppmd.parse_props(coder.props)
     elif method == M_AES:
         _aes_props(coder.props)
 
@@ -623,12 +643,11 @@ def _run_coder(coder: _Coder, inputs: Sequence[bytes], size: int, budget: Budget
         return decompress.deflate64(source, size, budget, what)[0]
     if method == M_BZIP2:
         return decompress.bzip2(source, size, budget, what)[0]
-    if method == M_PPMD:
-        budget.charge_inflate(size, what)
-        return ppmd.decode(source, coder.props, size, max(budget.limit, ppmd.MIN_MEM), what)
     if method == M_AES:
         cycles, salt, iv = _aes_props(coder.props)
-        plain = aes.cbc_decrypt(keys.key(cycles, salt), iv, source)
+        # CBC: a prefix of whole blocks decrypts to the same leading plaintext, so only decrypt what is needed
+        needed = -(-size // aes.BLOCK) * aes.BLOCK
+        plain = aes.cbc_decrypt(keys.key(cycles, salt), iv, source[:needed])
         if len(plain) < size:
             raise ParseError(f"{what}: encrypted data is shorter than {size} bytes")
         return plain[:size]
@@ -643,10 +662,6 @@ def _run_coder(coder: _Coder, inputs: Sequence[bytes], size: int, budget: Budget
         if len(coder.props) != 1:
             raise ParseError("invalid Delta properties")
         return filters.delta(body, coder.props[0] + 1, what)
-    if method == M_ARM64:
-        return filters.arm64(body, _start(coder))
-    if method == M_RISCV:
-        return filters.riscv(body, _start(coder))
     if method in (M_SWAP2, M_SWAP4):
         return filters.swap(body, 2 if method == M_SWAP2 else 4)
     raise ParseError(f"method {method_name(method)} is not supported")
@@ -934,9 +949,9 @@ def extract(data: bytes, max_decomp: int = DEFAULT_MAX_DECOMP, *, password: Opti
     return sink.entries
 
 
-def info(data: bytes, *, password: Optional[str] = None) -> List[Tuple[str, str]]:
+def info(data: bytes, max_decomp: int = DEFAULT_MAX_DECOMP, *, password: Optional[str] = None) -> List[Tuple[str, str]]:
     try:
-        archive = read_archive(data, password=password)
+        archive = read_archive(data, max_decomp, password=password)
     except PasswordRequired:
         version, _raw = _signature_header(as_bytes(data))
         return [

@@ -3,20 +3,24 @@
 Entry names come straight from untrusted containers.  Before they touch a
 file system they are split on ``/`` and ``\\``, stripped of empty, ``.`` and
 ``..`` components (so nothing can escape the output directory), cleaned of
-characters Windows rejects, kept clear of reserved device names, shortened,
-and finally made unique case-insensitively -- also against directories
-other entries need.
+characters Windows rejects, kept clear of reserved device names, shortened
+(in characters and in UTF-8 bytes), and finally made unique case-insensitively
+(and normalization-insensitively) -- also against directories other entries
+need.
 """
 
 from __future__ import annotations
 
 import posixpath
+import unicodedata
 from typing import Dict, List, Sequence
 
-__all__ = ["MAX_COMPONENT", "MAX_COMPONENTS", "sanitize_component", "split_name", "directory_path", "plan",
-           "respell"]
+__all__ = ["MAX_COMPONENT", "MAX_COMPONENT_BYTES", "MAX_COMPONENTS", "sanitize_component", "split_name",
+           "directory_path", "plan", "respell", "path_key"]
 
 MAX_COMPONENT = 120
+#: UTF-8 bytes per component (Linux and macOS allow 255; a ``~N`` suffix may still be added).
+MAX_COMPONENT_BYTES = 240
 MAX_COMPONENTS = 32
 _ILLEGAL = frozenset('<>:"|?*\\/')
 _RESERVED = frozenset(
@@ -27,13 +31,36 @@ _RESERVED = frozenset(
 )
 
 
+def path_key(path: str) -> str:
+    """The form under which two paths are the same file on a case-insensitive file system (NTFS, APFS)."""
+    return unicodedata.normalize("NFC", path).casefold()
+
+
+def _utf8_size(text: str) -> int:
+    """UTF-8 length of *text* (a lone surrogate counts as the 3 bytes it would take escaped)."""
+    return sum(1 if code < 0x80 else 2 if code < 0x800 else 3 if code < 0x10000 else 4
+               for code in map(ord, text))
+
+
+def _fit(text: str, room: int) -> str:
+    """The longest prefix of *text* (cut at a code-point boundary) that takes at most *room* UTF-8 bytes."""
+    used = 0
+    for index, code in enumerate(map(ord, text)):
+        used += 1 if code < 0x80 else 2 if code < 0x800 else 3 if code < 0x10000 else 4
+        if used > room:
+            return text[:index]
+    return text
+
+
 def _shorten(name: str) -> str:
-    if len(name) <= MAX_COMPONENT:
+    if len(name) <= MAX_COMPONENT and _utf8_size(name) <= MAX_COMPONENT_BYTES:
         return name
     stem, ext = posixpath.splitext(name)
     if len(ext) > 16:
         stem, ext = name, ""
-    return stem[:MAX_COMPONENT - len(ext)] + ext
+    stem = _fit(stem[:MAX_COMPONENT - len(ext)], MAX_COMPONENT_BYTES - _utf8_size(ext))
+    # Windows drops trailing dots and spaces, so a cut must not leave one (two names would alias)
+    return (stem + ext).rstrip(" .") or "_"
 
 
 def sanitize_component(part: str) -> str:
@@ -72,39 +99,46 @@ def directory_path(name: str) -> str:
 def plan(names: Sequence[str], directories: Sequence[str] = ()) -> List[str]:
     """A unique ``/``-separated relative path for every (file) name, in order.
 
-    Uniqueness is case-insensitive, and a file never takes a path that is
-    needed as a directory -- by another entry below it or by one of the
-    container's own *directories* (see :func:`directory_path`); clashes get a
-    ``~N`` suffix.  Directories themselves are not renamed: several entries
-    in one folder share it.
+    Uniqueness is case-insensitive (see :func:`path_key`), and a file never
+    takes a path that is needed as a directory -- by another entry below it or
+    by one of the container's own *directories* (see :func:`directory_path`);
+    clashes get a ``~N`` suffix.  Directories themselves are not renamed:
+    several entries in one folder share it.
     """
     split = [split_name(name) for name in names]
     folders = [path for path in (directory_path(name) for name in directories) if path]
     needed = set()
     for parts in split:
         for depth in range(1, len(parts)):
-            needed.add("/".join(parts[:depth]).lower())
+            needed.add(path_key("/".join(parts[:depth])))
     for path in folders:
         parts = path.split("/")
         for depth in range(1, len(parts) + 1):
-            needed.add("/".join(parts[:depth]).lower())
+            needed.add(path_key("/".join(parts[:depth])))
     taken = set()
+    # The next ~N counter worth trying per (folder, stem, extension): taken only grows and needed is fixed,
+    # so every counter below it was already found not free and stays so (N identical names cost O(N)).
+    next_free: Dict[str, int] = {}
     result: List[str] = []
     for parts in split:
         candidate = "/".join(parts)
-        if candidate.lower() in taken or candidate.lower() in needed:
+        key = path_key(candidate)
+        if key in taken or key in needed:
             stem, ext = posixpath.splitext(parts[-1])
             if len(ext) > 16:
                 stem, ext = parts[-1], ""
-            counter = 1
+            series = path_key("/".join(parts[:-1]) + "/" + stem + "\x00" + ext)
+            counter = next_free.get(series, 1)
             while True:
                 suffix = f"~{counter}"
                 leaf = stem[:MAX_COMPONENT - len(ext) - len(suffix)] + suffix + ext
                 candidate = "/".join(parts[:-1] + [leaf])
-                if candidate.lower() not in taken and candidate.lower() not in needed:
+                key = path_key(candidate)
+                if key not in taken and key not in needed:
                     break
                 counter += 1
-        taken.add(candidate.lower())
+            next_free[series] = counter + 1
+        taken.add(key)
         result.append(candidate)
     return result
 
@@ -116,14 +150,14 @@ def respell(path: str, spellings: Dict[str, str], directory: bool = False) -> st
     ``BIN/y`` belong to one folder.  A case-insensitive file system (Windows,
     macOS) puts them there by itself; on a case-sensitive one (Linux) they
     would land in two sibling folders.  Spelling each folder like its first
-    occurrence gives the same tree everywhere.  *spellings* maps a lower-case
-    folder path to its first spelling and is updated in place; with
+    occurrence gives the same tree everywhere.  *spellings* maps a folder's
+    :func:`path_key` to its first spelling and is updated in place; with
     *directory* the last component is a folder too (it is a file otherwise).
     """
     parts = path.split("/") if path else []
     count = len(parts) if directory else max(len(parts) - 1, 0)
     folders: List[str] = []
     for part in parts[:count]:
-        key = "/".join(folders + [part]).lower()
+        key = path_key("/".join(folders + [part]))
         folders.append(spellings.setdefault(key, part))
     return "/".join(folders + parts[count:])

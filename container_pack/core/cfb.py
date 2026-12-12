@@ -7,9 +7,10 @@ smaller than the mini-stream cutoff live in the mini stream (64-byte mini
 sectors chained through the MiniFAT).  Every chain walk is cycle-checked and
 bounded by the number of sectors in the file.
 
-Each stream becomes an entry named by its storage path (``Storage/Stream``).
-Windows Installer stream names, which pack two characters into one code
-point, are decoded the way 7-Zip does (table streams get a ``!`` prefix).
+Each stream becomes an entry named by its storage path (``Storage/Stream``),
+exactly as the directory records it.  (Windows Installer packs most of its
+stream names into code points of the CJK range; no public specification
+documents that packing, so those names are shown as stored, not decoded.)
 
 Beyond the streams themselves:
 
@@ -39,7 +40,7 @@ from .model import Entry
 from .names import join, utf16le
 from .reader import as_bytes
 
-__all__ = ["NAME", "TITLE", "detect", "extract", "info", "decode_msi_name", "SIGNATURE", "CompoundFile",
+__all__ = ["NAME", "TITLE", "detect", "extract", "info", "SIGNATURE", "CompoundFile",
            "property_set", "ole10native", "format_guid"]
 
 NAME = "cfb"
@@ -67,6 +68,8 @@ SUMMARY = "\x05SummaryInformation"
 DOC_SUMMARY = "\x05DocumentSummaryInformation"
 OLE10_NATIVE = "\x01Ole10Native"
 _FILETIME_EPOCH = 11644473600
+#: 1970-01-01 UTC: FILETIMEs are converted from it, which works for any year on every OS.
+_EPOCH = datetime.datetime(1970, 1, 1, tzinfo=datetime.timezone.utc)
 _SUMMARY_NAMES = MappingProxyType({
     2: "Title", 3: "Subject", 4: "Author", 5: "Keywords", 6: "Comments", 7: "Template", 8: "Last saved by",
     9: "Revision number", 11: "Last printed", 12: "Created", 13: "Last saved", 14: "Page count", 15: "Word count",
@@ -74,32 +77,6 @@ _SUMMARY_NAMES = MappingProxyType({
 })
 _DOC_SUMMARY_NAMES = MappingProxyType({2: "Category", 14: "Manager", 15: "Company"})
 _VT_I2, _VT_I4, _VT_BSTR, _VT_BOOL, _VT_UI4, _VT_LPSTR, _VT_LPWSTR, _VT_FILETIME = 2, 3, 8, 11, 19, 30, 31, 64
-_MSI_CHARS = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz._"
-_MSI_BASE = 0x3800
-
-
-def decode_msi_name(name: str) -> str:
-    """Decode a Windows Installer stream name; other names are returned unchanged.
-
-    Mirrors 7-Zip's ``CompoundMsiNameToFileName``: only a name made entirely
-    of code points in ``[0x3800, 0x4840]`` is decoded.
-    """
-    if not name or any(not _MSI_BASE <= ord(ch) <= _MSI_BASE + 64 * 65 for ch in name):
-        return name
-    out = []
-    for ch in name:
-        value = ord(ch) - _MSI_BASE
-        low, high = value & 63, value >> 6
-        if high <= 64:
-            out.append(_MSI_CHARS[low])
-            if high == 64:
-                break
-            out.append(_MSI_CHARS[high])
-        else:
-            out.append("!")
-    return "".join(out)
-
-
 @dataclass(frozen=True)
 class DirEntry:
     index: int
@@ -125,10 +102,11 @@ def _filetime(value: int) -> Optional[str]:
         return None
     seconds = value / 10_000_000 - _FILETIME_EPOCH
     try:
-        stamp = datetime.datetime.fromtimestamp(seconds, datetime.timezone.utc)
-    except (OverflowError, OSError, ValueError):
+        stamp = _EPOCH + datetime.timedelta(seconds=seconds)
+    except (OverflowError, ValueError):  # beyond year 9999
         return None
-    return stamp.strftime("%Y-%m-%d %H:%M:%S UTC")
+    return (f"{stamp.year:04d}-{stamp.month:02d}-{stamp.day:02d} "
+            f"{stamp.hour:02d}:{stamp.minute:02d}:{stamp.second:02d} UTC")
 
 
 def property_set(data: bytes) -> List[Tuple[int, object]]:
@@ -265,6 +243,10 @@ class CompoundFile:
         self.mini_size = 1 << mini_shift
         # sector N lives at (N + 1) * sector_size; a partial last sector is still addressable
         self.num_sectors = max(0, (len(data) - self.sector_size + self.sector_size - 1) // self.sector_size)
+        # Bytes of sector chains followed so far (mini sectors count 64 bytes).  A valid file's chains are
+        # disjoint and walked a few times; chains that many entries share are cut off past this.
+        self._chain_work = 0
+        self._chain_limit = (8 * (self.num_sectors + 1) + 4096) * self.sector_size
         self.fat = self._load_fat()
         self.entries = self._load_directory()
         if not self.entries or self.entries[0].kind != TYPE_ROOT:
@@ -311,8 +293,14 @@ class CompoundFile:
             fat.extend(self._sector_words(index))
         return fat
 
-    def chain(self, start: int, table: Sequence[int], max_len: int, what: str) -> List[int]:
-        """Follow *table* from *start*, returning at most *max_len* sector numbers."""
+    def chain(self, start: int, table: Sequence[int], max_len: int, what: str,
+              unit: Optional[int] = None) -> List[int]:
+        """Follow *table* from *start*, returning at most *max_len* sector numbers.
+
+        *unit* is the size of the sectors *table* chains (default: a regular
+        sector); every step is counted against the file's chain budget.
+        """
+        step = self.sector_size if unit is None else unit
         result: List[int] = []
         seen: Set[int] = set()
         current = start
@@ -321,6 +309,9 @@ class CompoundFile:
                 raise ParseError(f"{what}: broken sector chain at {current:#x}")
             if current in seen:
                 raise ParseError(f"{what}: sector chain loops")
+            self._chain_work += step
+            if self._chain_work > self._chain_limit:
+                raise ParseError(f"{what}: sector chains overlap more than a valid file allows")
             seen.add(current)
             result.append(current)
             current = table[current]
@@ -376,7 +367,7 @@ class CompoundFile:
             if entry.size > max_possible:
                 raise ParseError(f"stream claims {entry.size} bytes but the mini stream holds {max_possible}")
             needed = (entry.size + self.mini_size - 1) // self.mini_size
-            sectors = self.chain(entry.start, minifat, needed, "mini stream chain")
+            sectors = self.chain(entry.start, minifat, needed, "mini stream chain", self.mini_size)
             pieces = []
             for index in sectors:
                 start = index * self.mini_size
@@ -452,7 +443,7 @@ class CompoundFile:
             storages: List[Tuple[int, str, int]] = []
             for index in self._siblings(child, visited):
                 entry = self.entries[index]
-                path = join(prefix, decode_msi_name(entry.name) or f"entry_{index}")
+                path = join(prefix, entry.name or f"entry_{index}")
                 if entry.kind == TYPE_STREAM:
                     result.append((path, entry, ""))
                 elif entry.kind == TYPE_STORAGE:
@@ -495,7 +486,7 @@ def extract(data: bytes, max_decomp: int = DEFAULT_MAX_DECOMP) -> List[Entry]:
     reached = cfb.reachable()
     for entry in cfb.entries:
         if entry.kind == TYPE_STREAM and entry.index not in reached and entry.size:
-            name = decode_msi_name(entry.name) or f"entry_{entry.index}"
+            name = entry.name or f"entry_{entry.index}"
             _add_stream(cfb, sink, f"[orphaned]/{entry.index}-{name}", entry,
                         "not linked from the directory tree (orphaned or deleted)")
     return sink.entries

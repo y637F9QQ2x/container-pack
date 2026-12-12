@@ -1,7 +1,9 @@
 """AES (FIPS-197) in pure Python: CBC decryption and CTR mode.
 
 Used for 7-Zip's ``7zAES`` coder (AES-256-CBC) and PyInstaller's encrypted
-PYZ entries (AES-128-CTR, as written by ``tinyaes``).  Table-driven; about a
+PYZ entries (AES-128-CTR with a big-endian 128-bit counter, the mode
+PyInstaller uses through the ``tinyaes`` package).  Written from FIPS-197
+and NIST SP 800-38A; the tables are computed at import.  Table-driven; about a
 megabyte per second, which is ample for the encrypted streams these formats
 hold.  Keys must be 16, 24 or 32 bytes.
 """
@@ -11,6 +13,7 @@ from __future__ import annotations
 from typing import List, Tuple
 
 from .errors import ParseError
+from .limits import check_cancelled
 
 __all__ = ["BLOCK", "AES", "cbc_decrypt", "ctr_xcrypt"]
 
@@ -150,6 +153,8 @@ def cbc_decrypt(key: bytes, iv: bytes, data: bytes) -> bytes:
     previous = int.from_bytes(iv, "big")
     decrypt = cipher.decrypt_block
     for start in range(0, len(data) - len(data) % BLOCK, BLOCK):
+        if not start & 0xFFFF:  # every 4096 blocks
+            check_cancelled()
         block = data[start:start + BLOCK]
         plain = int.from_bytes(decrypt(block), "big") ^ previous
         out += plain.to_bytes(BLOCK, "big")
@@ -165,6 +170,8 @@ def ctr_xcrypt(key: bytes, counter: bytes, data: bytes) -> bytes:
     value = int.from_bytes(counter, "big")
     out = bytearray()
     for start in range(0, len(data), BLOCK):
+        if not start & 0xFFFF:  # every 4096 blocks
+            check_cancelled()
         stream = cipher.encrypt_block(value.to_bytes(BLOCK, "big"))
         chunk = data[start:start + BLOCK]
         out += (int.from_bytes(chunk, "big") ^ int.from_bytes(stream[:len(chunk)], "big")).to_bytes(len(chunk), "big")

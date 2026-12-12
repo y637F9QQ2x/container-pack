@@ -35,7 +35,7 @@ def test_source_view_prefers_the_raw_view():
 
 def test_source_name():
     assert adapter.source_name(_raw(b"x")) == "image.bin"
-    view = bn.BinaryView(b"x", file=bn.FileMetadata("/tmp/db.bndb", original_filename="/home/u/fw.uf2"))
+    view = bn.BinaryView(b"x", file=bn.FileMetadata("/tmp/db.bndb", original_filename="/data/firmware/fw.uf2"))
     assert adapter.source_name(view) == "fw.uf2"
     assert adapter.source_name(bn.BinaryView(b"x", filename="")) == "container"
 
@@ -114,17 +114,70 @@ def test_annotate_maps_offsets_through_segments():
     assert list(mapped.comments) == [0x401080]
 
 
+SUMMARY = {"format": "cab", "entries": 1, "errors": 0, "bytes": 3}
+
+
 def test_store_summary_and_show_report():
     data = b.cab_image([(0, [("a", b"abc")])])
     view = _raw(data)
     analysis = registry.analyze(data)
-    adapter.store_summary(view, analysis)
-    assert view.query_metadata(adapter.METADATA_KEY) == {"format": "cab", "entries": 1, "errors": 0, "bytes": 3}
+    view.store_metadata(adapter.LEGACY_SUMMARY_KEY, {"format": "uf2", "entries": 9})  # left by release 1.0.0
+    assert adapter.store_summary(view, analysis) is True
+    assert json.loads(view.query_metadata(adapter.STATE_KEY)) == {
+        "format": "container-pack-state", "version": 1, "summary": SUMMARY}
+    assert adapter.load_summary(view) == SUMMARY and adapter.LEGACY_SUMMARY_KEY not in view.metadata
     # persistent, but not marked as a change to the database
-    assert view.metadata_flags[adapter.METADATA_KEY] == bn.MetadataStoreFlag.MetadataStorePersistent
+    assert view.metadata_flags[adapter.STATE_KEY] == bn.MetadataStoreFlag.MetadataStorePersistent
     adapter.show_report(view, "x.cab", analysis)
     (title, markdown, plaintext), = view.reports
     assert title == "Container Pack: x.cab" and "| 1 | a | 3 |" in markdown and "Format:" in plaintext
+
+
+def test_summary_of_release_1_0_0_is_read_and_migrated():
+    view = _raw(b"x")
+    old = {"format": "uf2", "entries": 1, "errors": 0, "bytes": 1024, "junk": [1], "offset": True}
+    view.store_metadata(adapter.LEGACY_SUMMARY_KEY, old)
+    clean = {"format": "uf2", "entries": 1, "errors": 0, "bytes": 1024}
+    assert adapter.load_summary(view) == clean
+    assert adapter.migrate_state(view) is True
+    assert adapter.LEGACY_SUMMARY_KEY not in view.metadata and adapter.load_summary(view) == clean
+    assert adapter.migrate_state(view) is False  # nothing left to move
+    assert adapter.migrate_state(_raw(b"y")) is False  # nothing stored at all
+
+
+@pytest.mark.parametrize("raw", [
+    "not json", "[1]", '{"format": "other", "version": 1}', '{"format": "container-pack-state", "version": "1"}',
+    '{"format": "container-pack-state", "version": 0}', '{"format": "container-pack-state", "version": true}',
+    '{"format": "container-pack-state", "version": 1, "summary": [1]}', "[" * 100000, 7, {"format": "cab"},
+])
+def test_corrupt_state_is_ignored_and_replaced(raw):
+    data = b.cab_image([(0, [("a", b"abc")])])
+    view = _raw(data)
+    view.store_metadata(adapter.STATE_KEY, raw)
+    assert adapter.load_summary(view) is None
+    assert adapter.migrate_state(view) is False  # a stored state, even a broken one, is never overwritten by it
+    assert adapter.store_summary(view, registry.analyze(data)) is True
+    assert adapter.load_summary(view) == SUMMARY
+
+
+def test_state_of_a_newer_version_is_left_alone():
+    data = b.cab_image([(0, [("a", b"abc")])])
+    view = _raw(data)
+    newer = json.dumps({"format": "container-pack-state", "version": 2, "summary": {"format": "cab"}, "more": 1})
+    view.store_metadata(adapter.STATE_KEY, newer)
+    view.store_metadata(adapter.LEGACY_SUMMARY_KEY, {"format": "uf2"})
+    assert adapter.load_summary(view) is None
+    assert adapter.migrate_state(view) is False
+    assert adapter.store_summary(view, registry.analyze(data)) is False
+    assert view.query_metadata(adapter.STATE_KEY) == newer
+    assert any("written by a newer version" in text for level, text in bn.LOG if level == "warn")
+
+
+def test_corrupt_summary_of_release_1_0_0_stays_where_it_is():
+    view = _raw(b"x")
+    view.store_metadata(adapter.LEGACY_SUMMARY_KEY, "garbage")
+    assert adapter.load_summary(view) is None and adapter.migrate_state(view) is False
+    assert view.query_metadata(adapter.LEGACY_SUMMARY_KEY) == "garbage"
 
 
 def test_choice_labels_are_latin1_safe_and_distinct():
@@ -236,8 +289,27 @@ def test_write_entries_creates_directories_and_applies_times(tmp_path):
     assert os.path.isdir(os.path.join(root, "empty")) and result.directories == 2
     assert os.path.getmtime(os.path.join(root, "bin", "tool")) == 1700000000
     assert os.path.getmtime(os.path.join(root, "empty")) == 1600000000
-    if os.name != "nt":
-        assert os.stat(os.path.join(root, "bin", "tool")).st_mode & 0o111
+    if os.name != "nt":  # executable bits are only restored when asked for
+        assert not os.stat(os.path.join(root, "bin", "tool")).st_mode & 0o111
+        again = adapter.write_entries(entries, str(tmp_path), "y", executable=True)
+        assert os.stat(os.path.join(again.directory, "bin", "tool")).st_mode & 0o111
+
+
+def test_executable_bits_are_restored_only_when_asked(tmp_path, monkeypatch):
+    calls = []
+    monkeypatch.setattr(adapter, "_POSIX", True)  # what Linux and macOS do, on any test host
+    monkeypatch.setattr(adapter.os, "chmod", lambda path, mode: calls.append((os.path.basename(path), mode & 0o111)))
+    entries = [Entry("tool", b"#!", mode=0o755), Entry("plain", b"p", mode=0o644), Entry("unknown", b"u")]
+    adapter.write_entries(entries, str(tmp_path), "off")
+    adapter.write_entry(entries[0], str(tmp_path / "one"))
+    assert calls == []
+    adapter.write_entries(entries, str(tmp_path), "on", executable=True)
+    adapter.write_entry(entries[0], str(tmp_path / "two"), executable=True)
+    assert calls == [("tool", 0o111), ("two", 0o111)]
+    monkeypatch.setattr(adapter, "_POSIX", False)  # Windows: nothing to restore
+    calls.clear()
+    adapter.write_entries(entries, str(tmp_path), "windows", executable=True)
+    assert calls == []
 
 
 def test_write_entries_progress_can_cancel(tmp_path):
@@ -435,3 +507,80 @@ def test_directory_times_can_be_reapplied_after_more_files_arrive(tmp_path):
     os.utime(folder, (1700000000, 1700000000))  # what adding the subfolder does on most file systems
     adapter.apply_directory_times(result)
     assert os.path.getmtime(folder) == 1500000000
+
+
+# -- many entries at one offset; cancellation ------------------------------------------------------------
+
+
+def test_annotate_writes_each_address_once_however_many_entries_share_it(monkeypatch):
+    entries = tuple(Entry(f"e{i}", b"x", 4) for i in range(5000)) + (Entry("other", b"y", 8),)
+    analysis = registry.Analysis(registry.get("cab"), entries, ())
+    view = _raw(bytes(16))
+    view.set_comment_at(4, "mine\n[Container Pack] from an earlier run")
+    calls = []
+    real = view.set_comment_at
+
+    def recording(address, comment):
+        calls.append(address)
+        real(address, comment)
+
+    monkeypatch.setattr(view, "set_comment_at", recording)
+    result = adapter.annotate(view, analysis)
+    assert result.placed == 5001 and sorted(calls) == [4, 8]  # one write per address
+    expected = "\n".join(["mine"] + [f"[Container Pack] Microsoft Cabinet archive entry e{i} (1 bytes)"
+                                     for i in range(5000)])
+    assert view.comments[4] == expected
+    assert [tag[2] for tag in view.tags if tag[0] == 4] == [f"Microsoft Cabinet archive entry e{i} (1 bytes)"
+                                                           for i in range(5000)]
+    assert view.transactions == 1
+
+
+def test_annotate_can_be_cancelled():
+    from container_pack.core.errors import Cancelled
+    from container_pack.core.limits import cancellation
+
+    analysis = registry.Analysis(registry.get("cab"), (Entry("a", b"x", 4),), ())
+    view = _raw(bytes(16))
+    with cancellation(lambda: True):
+        with pytest.raises(Cancelled):
+            adapter.annotate(view, analysis)
+    assert view.comments == {}
+
+
+# -- names the strict UTF-8 encoder rejects; headless processes -----------------------------------------
+
+
+def test_a_name_with_a_lone_surrogate_does_not_break_the_manifest_or_the_report(tmp_path):
+    entries = [Entry("x\udcff", b"data"), Entry("plain", b"p")]
+    result = adapter.write_entries(entries, str(tmp_path), "s")
+    assert result.manifest
+    with open(result.manifest, encoding="utf-8") as handle:
+        manifest = json.load(handle)
+    assert [record["status"] for record in manifest["entries"]][1] == "written"
+    with open(result.manifest, "rb") as handle:
+        assert b'"x\\udcff"' in handle.read()  # written as a JSON escape...
+    assert manifest["entries"][0]["name"] == "x\udcff"  # ...which reads back as the original name
+    analysis = registry.Analysis(registry.get("cab"), tuple(entries), ())
+    from container_pack.core import report
+
+    markdown, plaintext = report.render("in\udcffput", analysis)
+    markdown.encode("utf-8")
+    plaintext.encode("utf-8")
+    assert "x\\udcff" in plaintext and "\udcff" not in plaintext
+
+
+def test_open_entry_never_loads_the_ui_module_when_headless(monkeypatch):
+    import binaryninjaui
+
+    monkeypatch.setattr(bn, "UI_ENABLED", False)  # the UI module itself is still importable here
+    path, opened = adapter.open_entry(Entry("dir/k.bin", b"K"))
+    assert opened is False and binaryninjaui.OPENED == []
+    with open(path, "rb") as handle:
+        assert handle.read() == b"K"
+
+
+def test_directories_differing_only_in_unicode_form_are_one_folder(tmp_path):
+    result = adapter.write_entries([], str(tmp_path), "n", directories=[("caf\u00e9", 1300000000),
+                                                                       ("cafe\u0301", None), ("\u03c3x", None),
+                                                                       ("\u03c2X", None)])
+    assert result.directories == 2

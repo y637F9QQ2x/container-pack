@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import time
+import types
 
 import pytest
 
@@ -141,6 +143,54 @@ def test_nesting_limits():
 def test_strings_with_brackets_are_not_nesting():
     header = {"files": {"[{weird}]": {"size": 1, "offset": "0"}, "q\"[": {"size": 1, "offset": "0"}}}
     assert [e.name for e in asar.extract(b.asar_pack(header, b"x"))] == ["[{weird}]", 'q"[']
+
+
+def test_unterminated_escaped_quotes_are_rejected_in_linear_time():
+    raw = b'{"files":{"a":"' + b'\\"' * 200_000
+    started = time.monotonic()
+    with pytest.raises(ParseError):
+        asar.extract(b.asar_pack(raw, b""))
+    with pytest.raises(ParseError):
+        asar.info(b.asar_pack(raw, b""))
+    assert time.monotonic() - started < 10  # the old pre-scan regex needed hours for this header
+
+
+def test_oversized_header_is_rejected_before_decoding(monkeypatch):
+    def boom(_text):
+        raise AssertionError("json.loads must not run for an oversized header")
+
+    monkeypatch.setattr(asar, "MAX_JSON_LENGTH", len(KAT_JSON) - 1)
+    monkeypatch.setattr(asar, "json", types.SimpleNamespace(loads=boom))
+    with pytest.raises(ParseError, match="larger than"):
+        asar.read_header(KAT)
+    with pytest.raises(ParseError, match="larger than"):
+        asar.extract(KAT)
+
+
+def test_header_at_the_length_limit_is_accepted(monkeypatch):
+    monkeypatch.setattr(asar, "MAX_JSON_LENGTH", len(KAT_JSON))
+    (entry,) = asar.extract(KAT)
+    assert entry.data == v.HELLO
+
+
+def test_container_spam_is_rejected(monkeypatch):
+    monkeypatch.setattr(asar, "MAX_JSON_CONTAINERS", 10)
+    spam = b'{"files":{"a":[' + b"{}," * 20 + b"{}]}}"
+    with pytest.raises(ParseError, match="objects and arrays"):
+        asar.extract(b.asar_pack(spam, b""))
+    few = b'{"files":{"a":[' + b"{}," * 3 + b"{}]}}"  # 7 containers: under the cap, so it decodes
+    header, _base = asar.read_header(b.asar_pack(few, b""))
+    assert header == {"files": {"a": [{}, {}, {}, {}]}}
+
+
+def test_escaped_backslash_before_a_quote_ends_the_string():
+    # "a\\" is the key a + backslash: the quote after the escaped backslash closes the string,
+    # so the brackets that follow count towards the nesting limit.
+    deep = b'{"files":{"a\\\\":' + b"[" * 200 + b"]" * 200 + b"}}"
+    with pytest.raises(ParseError, match="nests deeper"):
+        asar.extract(b.asar_pack(deep, b""))
+    header = {"files": {"a\\": {"size": 1, "offset": "0"}, "b\\\"[[[": {"size": 1, "offset": "0"}}}
+    assert [e.name for e in asar.extract(b.asar_pack(header, b"x"))] == ["a\\", 'b\\"[[[']
 
 
 def test_overlapping_files_are_bounded_by_the_output_limit():

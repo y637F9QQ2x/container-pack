@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import random
+import time
 
 import pytest
 
@@ -298,3 +299,192 @@ def test_analysis_inside_a_shared_budget_charges_it():
         with pytest.raises(LimitError):  # 3000 more would exceed what is left of the shared 5000
             registry.analyze(data, max_decomp=1 << 20)
         assert registry.analyze(data, max_decomp=1 << 20, tolerant=True).limit_hit
+
+
+# -- plan(): linear in repeated names, identical to the original algorithm -----------------------------
+
+
+def _reference_plan(names_, directories=()):
+    """The original plan(): every clash probes ~1, ~2, ... from the start (quadratic in repeated names)."""
+    import posixpath
+
+    split = [outpaths.split_name(name) for name in names_]
+    folders = [path for path in (outpaths.directory_path(name) for name in directories) if path]
+    needed = set()
+    for parts in split:
+        for depth in range(1, len(parts)):
+            needed.add("/".join(parts[:depth]).lower())
+    for path in folders:
+        parts = path.split("/")
+        for depth in range(1, len(parts) + 1):
+            needed.add("/".join(parts[:depth]).lower())
+    taken = set()
+    result = []
+    for parts in split:
+        candidate = "/".join(parts)
+        if candidate.lower() in taken or candidate.lower() in needed:
+            stem, ext = posixpath.splitext(parts[-1])
+            if len(ext) > 16:
+                stem, ext = parts[-1], ""
+            counter = 1
+            while True:
+                suffix = f"~{counter}"
+                leaf = stem[:outpaths.MAX_COMPONENT - len(ext) - len(suffix)] + suffix + ext
+                candidate = "/".join(parts[:-1] + [leaf])
+                if candidate.lower() not in taken and candidate.lower() not in needed:
+                    break
+                counter += 1
+        taken.add(candidate.lower())
+        result.append(candidate)
+    return result
+
+
+def test_plan_equals_the_original_algorithm():
+    rng = random.Random(1234)
+    long_stem = "n" * (outpaths.MAX_COMPONENT - 4)
+    tokens = ["a", "A", "a~1", "a~2", "A~1", "a~1~1", "x.txt", "X.TXT", "x~1.txt", "x~2.TXT", "d", "D",
+              long_stem + ".txt", long_stem + "nn.txt", long_stem + "nnnn", "n" * outpaths.MAX_COMPONENT,
+              "n" * (outpaths.MAX_COMPONENT + 3), "y." + "z" * 20, "y." + "z" * 20 + "~1"]
+    for _ in range(600):
+        names_ = []
+        for _ in range(rng.randint(1, 30)):
+            depth = rng.choice([1, 1, 1, 2, 3])
+            names_.append("/".join(rng.choice(tokens) for _ in range(depth)))
+        directories = [rng.choice(tokens) for _ in range(rng.randint(0, 3))]
+        assert outpaths.plan(names_, directories) == _reference_plan(names_, directories), (names_, directories)
+
+
+def test_plan_is_linear_in_repeated_names():
+    started = time.monotonic()
+    plan = outpaths.plan(["a"] * 100_000)
+    assert time.monotonic() - started < 30  # the original probing needed over an hour
+    assert plan[0] == "a" and plan[1] == "a~1" and plan[-1] == "a~99999"
+    mixed = outpaths.plan(["a.txt", "a~1.txt", "a.txt", "A.TXT", "a.txt"])
+    assert mixed == ["a.txt", "a~1.txt", "a~2.txt", "A~3.TXT", "a~4.txt"] == _reference_plan(
+        ["a.txt", "a~1.txt", "a.txt", "A.TXT", "a.txt"])
+
+
+# -- name lengths in bytes, trailing dots, case and normalization twins -------------------------------------
+
+
+def test_long_cjk_names_fit_the_255_byte_name_limit():
+    component = outpaths.sanitize_component("\u65e5" * 200)
+    assert len(component.encode("utf-8")) <= outpaths.MAX_COMPONENT_BYTES == 240
+    assert component == "\u65e5" * 80
+    with_ext = outpaths.sanitize_component("\u65e5" * 200 + ".txt")
+    assert with_ext.endswith(".txt") and len(with_ext.encode("utf-8")) <= 240
+    for path in outpaths.plan(["\u65e5" * 200, "\u65e5" * 200, "d/" + "\u00e9" * 300]):
+        for part in path.split("/"):
+            assert len(part.encode("utf-8")) <= 255, part
+    assert outpaths.sanitize_component("\ud800" * 200)  # lone surrogates are measured, not encoded
+
+
+def test_no_planned_component_ends_in_a_dot_or_space():
+    rng = random.Random(77)
+    alphabet = ["a", "b", ".", " ", "x" * 60, "\u65e5" * 30, ". ", "y.", "z "]
+    assert outpaths.sanitize_component("x" * 119 + "." + "y" * 20) == "x" * 119  # cut at the dot
+    for _ in range(300):
+        parts = ["".join(rng.choice(alphabet) for _ in range(rng.randint(1, 8))) for _ in range(rng.randint(1, 40))]
+        for path in outpaths.plan(["/".join(parts), "/".join(parts)]):
+            for part in path.split("/"):
+                assert part and not part.endswith((".", " ")), repr(part)
+                assert len(part.encode("utf-8")) <= 255
+
+
+def test_case_and_normalization_twins_get_a_suffix():
+    assert outpaths.plan(["\u03c3", "\u03c2"]) == ["\u03c3", "\u03c2~1"]  # sigma and final sigma
+    assert outpaths.plan(["\u00e9", "e\u0301"]) == ["\u00e9", "e\u0301~1"]  # NFC and NFD
+    assert outpaths.plan(["STRASSE", "stra\u00dfe"]) == ["STRASSE", "stra\u00dfe~1"]
+    assert outpaths.path_key("Caf\u00e9") == outpaths.path_key("CAFE\u0301")
+    spellings = {}
+    assert outpaths.respell("\u00e9/a", spellings) == "\u00e9/a"
+    assert outpaths.respell("E\u0301/b", spellings) == "\u00e9/b"
+
+
+# -- times outside 1970-3000 ---------------------------------------------------------------------------
+
+
+def test_times_before_1970_are_shown_on_every_os():
+    import datetime
+
+    from container_pack.core import cfb
+
+    text = report.modified_text(-31536000.0)  # 1969-01-01 UTC
+    assert text[:4] in ("1968", "1969") and len(text) >= 19
+    assert report.modified_text(None) == "" and report.modified_text(1e20) == ""
+    stamp = 1714979289.0
+    assert report.modified_text(stamp) == datetime.datetime.fromtimestamp(stamp).strftime("%Y-%m-%d %H:%M:%S")
+    epoch = datetime.datetime(1601, 1, 1, tzinfo=datetime.timezone.utc)
+    nineteen_fifty = int((datetime.datetime(1950, 6, 1, 12, 30, tzinfo=datetime.timezone.utc) - epoch)
+                         .total_seconds()) * 10_000_000
+    assert cfb._filetime(nineteen_fifty) == "1950-06-01 12:30:00 UTC"
+    assert cfb._filetime(1) == "1601-01-01 00:00:00 UTC"
+    assert cfb._filetime(0) is None and cfb._filetime(2 ** 64 - 1) is None
+
+
+# -- embedded-container scan: windowed searches, skipped spans, cancellation --------------------------------
+
+
+def _scan_fixture() -> bytes:
+    parts = [b"\x01" * 3, SAMPLES["cab"](), b"\x02" * 5, SAMPLES["7z"](), b"\x03" * 7, SAMPLES["uf2"](),
+             b"\x04" * 2, SAMPLES["android-boot"](), b"\x05", SAMPLES["squashfs"](), b"\x06" * 11,
+             SAMPLES["cfb"]()]
+    return b"".join(parts)
+
+
+@pytest.mark.parametrize("window", [3, 7, 4096])
+def test_scan_is_identical_with_any_search_window(monkeypatch, window):
+    from container_pack.core import iso9660, pyinstaller, reader
+
+    data = _scan_fixture()
+    pyi = b"MZ" + bytes(5) + SAMPLES["pyinstaller"]()
+    tricky_pyi = pyi + b"junk" + pyinstaller.MAGIC + b"x" * 30  # a bad cookie after the real one
+    disc = v.load("multisession.iso")
+    expected = (registry.scan(data), registry.scan(pyi), pyinstaller.find_archive(tricky_pyi),
+                [s.sector for s in iso9660._sessions(disc)])
+    assert [hit.format.name for hit in expected[0]] == ["cab", "7z", "uf2", "android-boot", "squashfs", "cfb"]
+    monkeypatch.setattr(reader, "FIND_WINDOW", window)
+    assert registry.scan(data) == expected[0]
+    assert registry.scan(pyi) == expected[1]
+    assert pyinstaller.find_archive(tricky_pyi) == expected[2]
+    assert [s.sector for s in iso9660._sessions(disc)] == expected[3]
+
+
+def test_sessions_skip_unaligned_markers():
+    from container_pack.core import iso9660
+
+    disc = bytearray(v.load("multisession.iso"))
+    sessions = [s.sector for s in iso9660._sessions(bytes(disc))]
+    marker = bytes([iso9660.VD_PRIMARY]) + iso9660.STANDARD_ID + b"\x01"
+    for sector in range(17, 40):  # unaligned copies of the descriptor marker in early sectors
+        position = sector * iso9660.SECTOR + 100 + sector
+        if not any(disc[position:position + 8]):
+            disc[position:position + 7] = marker
+    assert [s.sector for s in iso9660._sessions(bytes(disc))] == sessions
+
+
+def test_a_huge_span_skips_every_hit_inside_it_at_once():
+    import struct as struct_
+
+    image = bytearray(SAMPLES["squashfs"]())
+    struct_.pack_into("<Q", image, 40, 1 << 40)  # bytes_used: the image claims a terabyte
+    data = bytes(image) + b"hsqs" * 1_000_000
+    started = time.monotonic()
+    hits = registry.scan(data)
+    assert time.monotonic() - started < 30
+    assert [(hit.offset, hit.format.name) for hit in hits] == [(0, "squashfs")]
+
+
+def test_scan_and_detect_propagate_cancellation(monkeypatch):
+    from container_pack.core import reader
+    from container_pack.core.errors import Cancelled
+    from container_pack.core.limits import cancellation
+
+    monkeypatch.setattr(reader, "FIND_WINDOW", 7)  # several windows, so the searches poll
+    data = _scan_fixture()
+    with cancellation(lambda: True):
+        with pytest.raises(Cancelled):
+            registry.scan(data)
+        with pytest.raises(Cancelled):  # PyInstaller's cookie search polls; the cancel is not swallowed
+            registry.detect(b"plain data that is no container" * 10)
+    assert registry.detect(b"plain data that is no container" * 10) == []

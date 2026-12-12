@@ -422,27 +422,6 @@ def iso_image(files: Dict[str, bytes], joliet: bool = False, rock_ridge: bool = 
 CFB_SIGNATURE = bytes.fromhex("D0CF11E0A1B11AE1")
 FREESECT, ENDOFCHAIN, FATSECT, DIFSECT, NOSTREAM = 0xFFFFFFFF, 0xFFFFFFFE, 0xFFFFFFFD, 0xFFFFFFFC, 0xFFFFFFFF
 
-_MSI_ALPHABET = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz._"
-
-
-def msi_encode(name: str, table: bool = False) -> str:
-    """Windows Installer stream-name encoding (Wine ``encode_streamname``)."""
-    out = ["䡀"] if table else []
-    index = 0
-    while index < len(name):
-        first = _MSI_ALPHABET.find(name[index])
-        if first < 0:
-            out.append(name[index])
-            index += 1
-            continue
-        second = _MSI_ALPHABET.find(name[index + 1]) if index + 1 < len(name) else -1
-        if second >= 0:
-            out.append(chr(0x3800 + first + (second << 6)))
-            index += 2
-        else:
-            out.append(chr(0x4800 + first))
-            index += 1
-    return "".join(out)
 
 
 def _cfb_key(name: str) -> Tuple[int, str]:
@@ -610,9 +589,12 @@ def cab_checksum(data: bytes, seed: int = 0) -> int:
 def cab_image(folders: Sequence[Tuple[int, Sequence[Tuple[str, bytes]]]], set_id: int = 0x1234,
               reserve: Optional[Tuple[int, int, int]] = None, prev: Optional[Tuple[str, str]] = None,
               next_cab: Optional[Tuple[str, str]] = None, checksums: bool = True, block: int = 32768,
-              level: int = 6, folder_ids: Optional[Sequence[int]] = None, utf8: bool = False) -> bytes:
+              level: int = 6, folder_ids: Optional[Sequence[int]] = None, utf8: bool = False,
+              lzx_blocks: Optional[Sequence[Tuple[int, int]]] = None, lzx_translation: int = 0) -> bytes:
     """Folders are ``(compression, [(name, data), ...])``; compression 0 = none, 1 = MSZIP,
-    ``2 | window_bits << 8`` = Quantum (see ``_quantum_encoder``)."""
+    ``3 | window_bits << 8`` = LZX (:func:`lzx_frames`, one CFDATA block per 32 KiB frame, with
+    *lzx_blocks* and *lzx_translation* passed on).  ``2 | window_bits << 8`` (Quantum) stores the
+    bytes unchanged in such a folder: Quantum is never decoded, only reported."""
     flags = 0
     header_extra = b""
     folder_reserve = data_reserve = 0
@@ -645,10 +627,8 @@ def cab_image(folders: Sequence[Tuple[int, Sequence[Tuple[str, bytes]]]], set_id
             file_index += 1
         blocks = []
         history = b""
-        if compression & 0x0F == 2:  # Quantum: one CFDATA block per 32 KiB frame
-            from _quantum_encoder import QuantumEncoder
-
-            folder_blocks.append(QuantumEncoder((compression >> 8) & 0x1F).frames(stream))
+        if compression & 0x0F == 3:  # LZX: one CFDATA block per 32 KiB frame
+            folder_blocks.append(lzx_frames(stream, (compression >> 8) & 0x1F, lzx_blocks, lzx_translation))
             continue
         for start in range(0, len(stream), block):
             chunk = stream[start:start + block]
@@ -681,7 +661,7 @@ def cab_image(folders: Sequence[Tuple[int, Sequence[Tuple[str, bytes]]]], set_id
 
 
 # ---------------------------------------------------------------------------
-# Electron ASAR  (electron/asar lib/disk.js + chromium-pickle-js)
+# Electron ASAR  (the layout the electron/asar README documents)
 # ---------------------------------------------------------------------------
 
 
@@ -723,7 +703,7 @@ def asar_image(tree: Dict[str, Any], integrity: bool = True) -> bytes:
 
 
 # ---------------------------------------------------------------------------
-# PyInstaller CArchive  (PyInstaller/archive/writers.py CArchiveWriter)
+# PyInstaller CArchive  (the archive layout PyInstaller writes)
 # ---------------------------------------------------------------------------
 
 PYI_MAGIC = b"MEI\x0c\x0b\x0a\x0b\x0e"
@@ -752,7 +732,7 @@ def pyinstaller_image(entries: Sequence[Tuple[str, bytes, str, bool]], prefix: b
 
 
 # ---------------------------------------------------------------------------
-# SquashFS 4.0  (Linux fs/squashfs/squashfs_fs.h)
+# SquashFS 4.0  (the on-disk format the Linux kernel documents)
 # ---------------------------------------------------------------------------
 
 SQ_MAGIC = 0x73717368
@@ -985,8 +965,437 @@ def squashfs_image(files: Dict[str, Any], comp: str = "gzip", block_size: int = 
     return bytes(data)
 
 
+def squashfs_shared_listing(count: int) -> bytes:
+    """A hostile, uncompressed SquashFS 4.0 image whose walk revisits one listing *count* times.
+
+    The root lists *count* directories ``d00000``...; every one of them points
+    at the same directory listing, whose *count* entries all name the root
+    directory again.
+    """
+    inode_size = 32  # basic directory inode: 16-byte header + 16-byte body
+    meta_block = 8192 + 2  # an uncompressed metadata block with its 2-byte header
+
+    def ref(number: int) -> int:
+        position = number * inode_size
+        return ((position // 8192) * meta_block) << 16 | position % 8192
+
+    def listing(entries: Sequence[Tuple[str, int, int]]) -> bytes:
+        out = bytearray()
+        index = 0
+        while index < len(entries):
+            start_block = entries[index][1] >> 16
+            base = entries[index][2]
+            run = []
+            while index < len(entries) and len(run) < 256 and entries[index][1] >> 16 == start_block:
+                run.append(entries[index])
+                index += 1
+            out += struct.pack("<III", len(run) - 1, start_block, base)
+            for name, inode_ref, number in run:
+                raw = name.encode("ascii")
+                out += struct.pack("<HhHH", inode_ref & 0xFFFF, number - base, 1, len(raw) - 1) + raw
+        return bytes(out)
+
+    root_number = count  # inodes 0..count-1 are the directories, then the root
+    shared = listing([(f"r{i:05d}", ref(root_number), root_number + 1) for i in range(count)])
+    root_listing = listing([(f"d{i:05d}", ref(i), i + 1) for i in range(count)])
+    assert len(shared) + 3 <= 0xFFFF and len(root_listing) + 3 <= 0xFFFF
+    directories = _SqMeta(lambda block: None)
+    directories.write(shared)
+    root_block, root_offset = directories.position()
+    directories.write(root_listing)
+    inodes = _SqMeta(lambda block: None)
+    for number in range(count):
+        inodes.write(struct.pack("<HHHHII", 1, 0o040755, 0, 0, 0, number + 1)
+                     + struct.pack("<IIHHI", 0, 2, len(shared) + 3, 0, root_number + 1))
+    assert inodes.position() == (ref(root_number) >> 16, ref(root_number) & 0xFFFF)
+    inodes.write(struct.pack("<HHHHII", 1, 0o040755, 0, 0, 0, root_number + 1)
+                 + struct.pack("<IIHHI", root_block, 2 + count, len(root_listing) + 3, root_offset, 0))
+    data = bytearray(96)
+    inode_table = len(data)
+    data += inodes.finish()
+    directory_table = len(data)
+    data += directories.finish()
+    id_meta = _SqMeta(lambda block: None)
+    id_meta.write(struct.pack("<I", 0))
+    id_start = len(data)
+    data += id_meta.finish()
+    id_table = len(data)
+    data += struct.pack("<Q", id_start)
+    struct.pack_into("<IIIIIHHHHHHQQQQQQQQ", data, 0, SQ_MAGIC, count + 1, 0, 4096, 0, 1, 12, 0x000B, 1, 4, 0,
+                     ref(root_number), len(data), id_table, SQ_NOT_SET, inode_table, directory_table, id_table,
+                     SQ_NOT_SET)
+    return bytes(data)
+
+
 # ---------------------------------------------------------------------------
-# 7z  (7-Zip DOC/7zFormat.txt)
+# LZX  ([MS-PATCH] and the Cabinet SDK's LZX format description)
+# ---------------------------------------------------------------------------
+#
+# A small encoder for tests: verbatim, aligned-offset and uncompressed blocks, the E8 call
+# translation and 32 KiB frames.  It favours reaching every block type and code path over
+# compression ratio, and like the rest of this file it imports nothing from the plugin.
+
+LZX_FRAME = 32768
+_SLOT_COUNTS = (30, 32, 34, 36, 38, 42, 50)
+
+
+def _lzx_slots() -> Tuple[Tuple[int, ...], Tuple[int, ...]]:
+    extra, base, position = [], [], 0
+    for slot in range(50):
+        count = 0 if slot < 4 else min((slot - 2) // 2, 17)
+        extra.append(count)
+        base.append(position)
+        position += 1 << count
+    return tuple(extra), tuple(base)
+
+
+_LZX_EXTRA, _LZX_BASE = _lzx_slots()
+
+
+class _LzxWriter:
+    """16-bit little-endian words filled most significant bit first."""
+
+    def __init__(self) -> None:
+        self.out = bytearray()
+        self.acc = 0
+        self.count = 0
+
+    def put(self, value: int, count: int) -> None:
+        if count == 0:
+            return
+        assert 0 <= value < 1 << count
+        self.acc = (self.acc << count) | value
+        self.count += count
+        while self.count >= 16:
+            self.count -= 16
+            self.out += ((self.acc >> self.count) & 0xFFFF).to_bytes(2, "little")
+        self.acc &= (1 << self.count) - 1
+
+    def align(self, at_least_one: bool = False) -> None:
+        pad = (16 - self.count) % 16
+        if pad == 0 and at_least_one:
+            pad = 16
+        self.put(0, pad)
+
+    def raw(self, data: bytes) -> None:
+        assert self.count == 0
+        self.out += data
+
+
+def lzx_e8_forward(data: bytes, translation: int) -> bytes:
+    """The encoder side of the E8 call translation (relative CALL operands become absolute)."""
+    out = bytearray(data)
+    for start in range(0, min(len(out), 32768 * LZX_FRAME), LZX_FRAME):
+        end = min(start + LZX_FRAME, len(out))
+        last = end - 10
+        position = out.find(0xE8, start, last) if last > start else -1
+        while position >= 0:
+            relative = struct.unpack_from("<i", out, position + 1)[0]
+            if -position <= relative < translation:
+                absolute = relative + position
+                if not 0 <= absolute < translation:
+                    absolute = relative - translation
+                struct.pack_into("<I", out, position + 1, absolute & 0xFFFFFFFF)
+            position = out.find(0xE8, position + 5, last)
+    return bytes(out)
+
+
+def _lzx_canonical(lengths: Sequence[int]) -> List[int]:
+    longest = max(lengths, default=0)
+    counts = [0] * (longest + 2)
+    for length in lengths:
+        counts[length] += 1
+    counts[0] = 0
+    first = [0] * (longest + 2)
+    code = 0
+    for length in range(1, longest + 1):
+        code = (code + counts[length - 1]) << 1
+        first[length] = code
+    codes = []
+    for length in lengths:
+        if length:
+            codes.append(first[length])
+            first[length] += 1
+        else:
+            codes.append(-1)
+    return codes
+
+
+def _lzx_complete_lengths(frequencies: Sequence[int]) -> List[int]:
+    """A complete prefix code over the used symbols: lengths k-1 and k for n symbols, 2**(k-1) < n <= 2**k."""
+    used = [index for index, count in enumerate(frequencies) if count]
+    if not used:
+        return [0] * len(frequencies)
+    if len(used) == 1:  # a complete code needs two symbols
+        used.append(next(index for index in range(len(frequencies)) if index not in used))
+        used.sort()
+    width = (len(used) - 1).bit_length()
+    short = (1 << width) - len(used)
+    lengths = [0] * len(frequencies)
+    for rank, index in enumerate(used):
+        lengths[index] = width - 1 if rank < short else width
+    return lengths
+
+
+def _lzx_write_tree(writer: _LzxWriter, previous: List[int], new: Sequence[int]) -> None:
+    """Send ``new`` as pretree-coded deltas against ``previous`` (runs: codes 17, 18 and 19)."""
+    pretree = _lzx_complete_lengths([1] * 20)
+    codes = _lzx_canonical(pretree)
+    for length in pretree:
+        writer.put(length, 4)
+    index = 0
+    while index < len(new):
+        run = 1
+        while index + run < len(new) and new[index + run] == new[index]:
+            run += 1
+        if new[index] == 0 and run >= 20:
+            take = min(run, 51)
+            writer.put(codes[18], pretree[18])
+            writer.put(take - 20, 5)
+        elif new[index] == 0 and run >= 4:
+            take = min(run, 19)
+            writer.put(codes[17], pretree[17])
+            writer.put(take - 4, 4)
+        elif run >= 4:
+            take = min(run, 5)
+            writer.put(codes[19], pretree[19])
+            writer.put(take - 4, 1)
+            delta = (previous[index] - new[index]) % 17
+            writer.put(codes[delta], pretree[delta])
+        else:
+            take = 1
+            delta = (previous[index] - new[index]) % 17
+            writer.put(codes[delta], pretree[delta])
+        index += take
+    previous[:] = new
+
+
+def _lzx_tokens(data: bytes, start: int, end: int, window: int, repeats: List[int], slots: int):
+    """Greedy LZ77 over ``data[start:end]`` (matches never leave it), as (literal) / (slot, length, extra) tokens."""
+    heads: Dict[bytes, List[int]] = {}
+    for position in range(max(0, start - 4096), start):
+        heads.setdefault(data[position:position + 3], []).append(position)
+    tokens = []
+    position = start
+    while position < end:
+        best_length, best_offset = 0, 0
+        limit = min(257, end - position)
+        if limit >= 3:
+            for repeat in repeats:  # prefer a repeated offset
+                if 0 < repeat <= position and repeat <= window:
+                    length = 0
+                    while length < limit and data[position + length] == data[position - repeat + length]:
+                        length += 1
+                    if length >= 3 and length > best_length:
+                        best_length, best_offset = length, repeat
+            for candidate in reversed(heads.get(data[position:position + 3], [])[-64:]):
+                offset = position - candidate
+                if offset > window or offset > (_LZX_BASE[slots - 1] + (1 << _LZX_EXTRA[slots - 1]) - 3):
+                    continue
+                length = 0
+                while length < limit and data[position + length] == data[candidate + length]:
+                    length += 1
+                if length > best_length:
+                    best_length, best_offset = length, offset
+        if best_length >= 3:
+            offset = best_offset
+            if offset == repeats[0]:
+                slot, extra = 0, 0
+            elif offset == repeats[1]:
+                slot, extra = 1, 0
+                repeats[0], repeats[1] = repeats[1], repeats[0]
+            elif offset == repeats[2]:
+                slot, extra = 2, 0
+                repeats[0], repeats[2] = repeats[2], repeats[0]
+            else:
+                formatted = offset + 2
+                slot = max(index for index in range(slots) if _LZX_BASE[index] <= formatted)
+                extra = formatted - _LZX_BASE[slot]
+                repeats[:] = [offset, repeats[0], repeats[1]]
+            tokens.append((slot, best_length, extra))
+            for step in range(best_length):
+                heads.setdefault(data[position + step:position + step + 3], []).append(position + step)
+            position += best_length
+        else:
+            tokens.append((data[position],))
+            heads.setdefault(data[position:position + 3], []).append(position)
+            position += 1
+    return tokens
+
+
+def _lzx_encode(data: bytes, window_bits: int, blocks: Optional[Sequence[Tuple[int, int]]],
+                translation: int) -> Tuple[bytes, List[int]]:
+    """The LZX stream for *data* and the stream offset where each 32 KiB frame's input ends."""
+    window = 1 << window_bits
+    slots = _SLOT_COUNTS[window_bits - 15]
+    source = lzx_e8_forward(data, translation) if translation else bytes(data)
+    if blocks is None:
+        blocks = [(1, len(source))]
+    assert sum(size for _kind, size in blocks) == len(source)
+    writer = _LzxWriter()
+    writer.put(1 if translation else 0, 1)
+    if translation:
+        writer.put(translation >> 16, 16)
+        writer.put(translation & 0xFFFF, 16)
+    main_previous = [0] * (256 + 8 * slots)
+    length_previous = [0] * 249
+    repeats = [1, 1, 1]
+    produced = 0
+    frame_ends: List[int] = []
+
+    def frame_done() -> None:
+        if produced % LZX_FRAME == 0 or produced == len(source):
+            writer.align()  # every frame ends on a 16-bit boundary
+            frame_ends.append(len(writer.out))
+
+    for kind, size in blocks:
+        writer.put(kind, 3)
+        writer.put(size, 24)
+        if kind == 3:
+            writer.align(at_least_one=True)
+            writer.raw(struct.pack("<3I", *repeats))
+            body = source[produced:produced + size]
+            done = 0
+            while done < size:
+                take = min(size - done, (produced // LZX_FRAME + 1) * LZX_FRAME - produced)
+                writer.raw(body[done:done + take])
+                done += take
+                produced += take
+                if done == size and size & 1:
+                    writer.raw(b"\x00")  # the padding byte after an odd-sized block
+                if produced % LZX_FRAME == 0 or produced == len(source):
+                    frame_ends.append(len(writer.out))
+            continue
+        tokens = []
+        position = produced
+        while position < produced + size:  # matches never cross a frame or block end
+            stop = min(produced + size, (position // LZX_FRAME + 1) * LZX_FRAME)
+            tokens.append(_lzx_tokens(source, position, stop, window, repeats, slots))
+            position = stop
+        flat = [token for group in tokens for token in group]
+        main_freq = [0] * len(main_previous)
+        length_freq = [0] * 249
+        for token in flat:
+            if len(token) == 1:
+                main_freq[token[0]] += 1
+            else:
+                slot, length, _extra = token
+                main_freq[256 + slot * 8 + min(length - 2, 7)] += 1
+                if length - 2 >= 7:
+                    length_freq[length - 9] += 1
+        main_lengths = _lzx_complete_lengths(main_freq)
+        length_lengths = _lzx_complete_lengths(length_freq)
+        if kind == 2:
+            for _ in range(8):
+                writer.put(3, 3)
+        head = main_previous[:256]
+        _lzx_write_tree(writer, head, main_lengths[:256])
+        tail = main_previous[256:]
+        _lzx_write_tree(writer, tail, main_lengths[256:])
+        main_previous[:] = main_lengths
+        _lzx_write_tree(writer, length_previous, length_lengths)
+        main_codes = _lzx_canonical(main_lengths)
+        length_codes = _lzx_canonical(length_lengths)
+        for token in flat:
+            if len(token) == 1:
+                writer.put(main_codes[token[0]], main_lengths[token[0]])
+                produced += 1
+            else:
+                slot, length, extra = token
+                symbol = 256 + slot * 8 + min(length - 2, 7)
+                writer.put(main_codes[symbol], main_lengths[symbol])
+                if length - 2 >= 7:
+                    writer.put(length_codes[length - 9], length_lengths[length - 9])
+                bits = _LZX_EXTRA[slot]
+                if kind == 2 and bits >= 3:
+                    writer.put(extra >> 3, bits - 3)
+                    writer.put(extra & 7, 3)  # aligned tree: every symbol has the 3-bit code equal to itself
+                else:
+                    writer.put(extra, bits)
+                produced += length
+            frame_done()
+    return bytes(writer.out), frame_ends
+
+
+def lzx_stream(data: bytes, window_bits: int = 15, blocks: Optional[Sequence[Tuple[int, int]]] = None,
+               translation: int = 0) -> bytes:
+    """An LZX stream that decodes to *data*.
+
+    *blocks* is a list of ``(block type, size)`` covering *data* (1 verbatim,
+    2 aligned offset, 3 uncompressed); by default one verbatim block.  With
+    *translation* the E8 call translation is applied with that file size.
+    """
+    return _lzx_encode(data, window_bits, blocks, translation)[0]
+
+
+def lzx_frames(data: bytes, window_bits: int = 15, blocks: Optional[Sequence[Tuple[int, int]]] = None,
+               translation: int = 0) -> List[Tuple[bytes, int]]:
+    """``(compressed bytes, uncompressed size)`` per 32 KiB frame: the CFDATA blocks of an LZX folder."""
+    stream, ends = _lzx_encode(data, window_bits, blocks, translation)
+    frames, start = [], 0
+    for number, end in enumerate(ends):
+        frames.append((stream[start:end], min(LZX_FRAME, len(data) - number * LZX_FRAME)))
+        start = end
+    return frames
+
+
+# ---------------------------------------------------------------------------
+
+
+def lzx_block_stream(tokens: Sequence[Any], window_bits: int = 15, size: Optional[int] = None, kind: int = 1,
+                     main_lengths: Optional[Sequence[int]] = None,
+                     length_lengths: Optional[Sequence[int]] = None) -> bytes:
+    """One hand-made verbatim (1) or aligned (2) block: *tokens* are literal byte values or ``(slot, length,
+    extra)`` matches, written as given (nothing is checked), with *size* declared in the block header.
+
+    The trees come from the token frequencies unless *main_lengths* / *length_lengths* replace them, so
+    tests can send malformed streams (incomplete trees, matches before the start or across a frame end).
+    """
+    slots = _SLOT_COUNTS[window_bits - 15]
+    main_freq = [0] * (256 + 8 * slots)
+    length_freq = [0] * 249
+    for token in tokens:
+        if isinstance(token, int):
+            main_freq[token] += 1
+        else:
+            slot, length, _extra = token
+            main_freq[256 + slot * 8 + min(length - 2, 7)] += 1
+            if length - 2 >= 7:
+                length_freq[length - 9] += 1
+    mains = list(main_lengths) if main_lengths is not None else _lzx_complete_lengths(main_freq)
+    lengths = list(length_lengths) if length_lengths is not None else _lzx_complete_lengths(length_freq)
+    writer = _LzxWriter()
+    writer.put(0, 1)  # no E8 translation
+    writer.put(kind, 3)
+    writer.put(sum(1 if isinstance(t, int) else t[1] for t in tokens) if size is None else size, 24)
+    if kind == 2:
+        for _ in range(8):
+            writer.put(3, 3)
+    _lzx_write_tree(writer, [0] * 256, mains[:256])
+    _lzx_write_tree(writer, [0] * (len(mains) - 256), mains[256:])
+    _lzx_write_tree(writer, [0] * 249, lengths)
+    main_codes, length_codes = _lzx_canonical(mains), _lzx_canonical(lengths)
+    for token in tokens:
+        if isinstance(token, int):
+            writer.put(main_codes[token], mains[token])
+            continue
+        slot, length, extra = token
+        symbol = 256 + slot * 8 + min(length - 2, 7)
+        writer.put(main_codes[symbol], mains[symbol])
+        if length - 2 >= 7:
+            writer.put(length_codes[length - 9], lengths[length - 9])
+        bits = _LZX_EXTRA[slot]
+        if kind == 2 and bits >= 3:
+            writer.put(extra >> 3, bits - 3)
+            writer.put(extra & 7, 3)
+        else:
+            writer.put(extra, bits)
+    writer.align()
+    return bytes(writer.out) + bytes(4)
+
+
+# ---------------------------------------------------------------------------
+# 7z  (DOC/7zFormat.txt of the LZMA SDK)
 # ---------------------------------------------------------------------------
 
 SEVENZIP_SIGNATURE = b"7z\xbc\xaf\x27\x1c"

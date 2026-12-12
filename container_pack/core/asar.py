@@ -1,7 +1,8 @@
 """Electron ASAR archives.
 
-Reference: https://github.com/electron/asar (``lib/disk.js``, ``lib/pickle.js``).
-The archive starts with two Chromium pickles:
+The layout is the one Electron's ``asar`` project (MIT) documents in its
+README; no code from it is used.  The archive starts with two Chromium
+pickles:
 
 * bytes 0-7: a size pickle -- ``uint32 4`` (payload size) and ``uint32 header_size``;
 * bytes 8-(8+header_size): the header pickle -- ``uint32 payload size``,
@@ -26,21 +27,26 @@ import struct
 from typing import Any, Dict, Iterator, List, Tuple
 
 from .errors import ParseError
-from .limits import DEFAULT_MAX_DECOMP, MAX_DEPTH, Budget, Collector, entry_cap, size_text
+from .limits import DEFAULT_MAX_DECOMP, MAX_DEPTH, MAX_ENTRIES, Budget, Collector, entry_cap, size_text
 from .model import Entry
 from .names import join, printable
 from .reader import as_bytes
 
-__all__ = ["NAME", "TITLE", "detect", "extract", "info", "read_header", "MAX_JSON_NESTING"]
+__all__ = ["NAME", "TITLE", "detect", "extract", "info", "read_header", "MAX_JSON_NESTING", "MAX_JSON_LENGTH",
+           "MAX_JSON_CONTAINERS"]
 
 NAME = "asar"
 TITLE = "Electron ASAR archive"
 
 #: JSON nesting accepted before ``json.loads`` is called (each directory level uses two).
 MAX_JSON_NESTING = 2 * MAX_DEPTH + 16
+#: Largest JSON header accepted (Electron headers are a few MiB); also bounds the one ``json.loads`` call.
+MAX_JSON_LENGTH = 32 << 20
+#: Objects and arrays accepted in the JSON header before ``json.loads`` is called.
+MAX_JSON_CONTAINERS = 4 * MAX_ENTRIES
 
-_STRINGS = re.compile(rb'"(?:[^"\\]|\\.)*"', re.DOTALL)
-_BRACKETS = re.compile(rb"[\[\]{}]")
+#: The bytes that matter for nesting: string quotes, escapes and brackets.
+_SPECIAL = re.compile(rb'[\\"\[\]{}]')
 _OFFSET = re.compile(r"[0-9]{1,20}")
 
 
@@ -59,13 +65,36 @@ def _layout(data: bytes) -> Tuple[int, int]:
 
 
 def _check_nesting(raw: bytes) -> None:
-    depth = 0
-    for match in _BRACKETS.finditer(_STRINGS.sub(b'""', raw)):
-        if match.group() in (b"{", b"["):
+    """Reject headers that nest too deeply or hold too many containers, in one linear pass.
+
+    Brackets inside JSON strings do not count.  Only single-byte matches are
+    used (no general regex repeat), so the scan is linear in the header size
+    and releases the GIL between matches.
+    """
+    depth = containers = 0
+    in_string = False
+    skip = -1  # the position right after a backslash inside a string (an escaped byte)
+    for match in _SPECIAL.finditer(raw):
+        pos = match.start()
+        char = raw[pos]
+        if in_string:
+            if pos == skip:
+                continue
+            if char == 0x5C:  # backslash
+                skip = pos + 1
+            elif char == 0x22:  # closing quote
+                in_string = False
+            continue
+        if char == 0x22:
+            in_string = True
+        elif char in (0x7B, 0x5B):  # { [
             depth += 1
             if depth > MAX_JSON_NESTING:
                 raise ParseError(f"ASAR header nests deeper than {MAX_JSON_NESTING} levels")
-        else:
+            containers += 1
+            if containers > MAX_JSON_CONTAINERS:
+                raise ParseError(f"ASAR header has more than {MAX_JSON_CONTAINERS} objects and arrays")
+        elif char in (0x7D, 0x5D):  # } ]
             depth -= 1
 
 
@@ -73,12 +102,17 @@ def read_header(data: bytes) -> Tuple[Dict[str, Any], int]:
     """The decoded JSON header and the absolute offset where file data starts."""
     data = as_bytes(data)
     json_length, base = _layout(data)
+    if json_length > MAX_JSON_LENGTH:
+        raise ParseError(f"ASAR header of {json_length} bytes is larger than the {MAX_JSON_LENGTH >> 20} MiB "
+                         "this reader accepts")
     raw = data[16:16 + json_length]
     _check_nesting(raw)
     try:
         header = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, ValueError, RecursionError) as exc:
         raise ParseError(f"ASAR header is not valid JSON: {exc}") from None
+    except MemoryError:
+        raise ParseError("ASAR header is too large to decode") from None
     if not isinstance(header, dict) or not isinstance(header.get("files"), dict):
         raise ParseError("ASAR header has no 'files' object")
     return header, base

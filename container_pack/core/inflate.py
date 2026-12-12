@@ -2,7 +2,8 @@
 
 Deflate64 is RFC 1951 deflate with a 64 KiB window, length code 285 carrying
 16 extra bits (base 3) instead of meaning 258, and distance codes 30 and 31
-(bases 32769 and 49153, 14 extra bits); see zlib's ``contrib/infback9``.
+(bases 32769 and 49153, 14 extra bits), as zlib's ``contrib/infback9``
+notes describe it.  The decoder itself follows RFC 1951.
 The same decoder handles plain deflate when ``deflate64`` is false (used by
 the tests to cross-check it against :mod:`zlib`).
 
@@ -14,6 +15,7 @@ from __future__ import annotations
 from typing import List, Sequence, Tuple
 
 from .errors import OutputOverflow, ParseError
+from .limits import check_cancelled
 
 __all__ = ["inflate"]
 
@@ -121,6 +123,8 @@ def inflate(data: bytes, max_out: int, deflate64: bool = True) -> Tuple[bytes, b
     window = 65536 if deflate64 else 32768
     final = False
     while not final:
+        check_cancelled()  # once per block, and every 64 KiB inside a Huffman block (below)
+        poll = len(out) + 0x10000
         final = bool(bits.take(1))
         kind = bits.take(2)
         if kind == 0:
@@ -174,6 +178,9 @@ def inflate(data: bytes, max_out: int, deflate64: bool = True) -> Tuple[bytes, b
         else:
             raise ParseError("invalid deflate block type 3")
         while True:
+            if len(out) >= poll:
+                check_cancelled()
+                poll = len(out) + 0x10000
             symbol = bits.symbol(lit_table, lit_bits)
             if symbol < 256:
                 out.append(symbol)

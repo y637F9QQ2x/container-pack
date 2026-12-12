@@ -365,4 +365,122 @@ def test_record_dates_and_rock_ridge_modes():
 def test_fuzz_optical_formats():
     seeds = [v.load("udf_only_0x0201.img")[:0x90000], v.load("eltorito.iso")[:0x30000],
              _raw(b.iso_image({"A.TXT": b"a"}), 2352, 16)]
-    assert _fuzz.run(iso, seeds, iterations=400, focus=(0x8000, 0x8000 + 0x800 * 40)) == 400
+    assert _fuzz.run(iso, seeds, focus=(0x8000, 0x8000 + 0x800 * 40)) == _fuzz.ITERATIONS
+
+
+# -- UDF: truncated descriptors, calendar edges, shared listings, metadata lookups ----------------------
+
+
+@pytest.mark.parametrize("name", ["udf_only_0x0201.img", "udf_only_0x0102.img", "udf_hd_512.img"])
+def test_udf_truncated_inside_its_descriptors_fails_cleanly(name):
+    data = v.load(name)
+    volume = udf.parse(data)
+    block_size, anchor = udf._anchor(data)
+    anchor_at = struct.unpack_from("<I", anchor, 12)[0] * block_size
+    _length, location = struct.unpack_from("<II", anchor, 16)
+    root = udf._Reader(data, volume, Budget(1 << 20)).physical(*volume.root)
+    # cutting the image before the anchor only hides the volume; after it, the descriptors that follow
+    # (the volume descriptor sequence when it comes later, the file set descriptor, the root entry) are cut
+    start = min(max(anchor_at, location * block_size), root)
+    stop = min(len(data), max(location * block_size, root) + 2 * block_size)
+    step = max(64, (stop - start) // 3000 // 64 * 64)
+    count = 0
+    for end in range(start, stop, step):
+        _fuzz.check(iso.extract, iso.detect, data[:end], iso.info)
+        count += 1
+    assert count > 10
+
+
+def test_udf_timestamps_at_the_ends_of_the_calendar():
+    plus_one_hour, minus_one_hour = 0x1000 | 60, 0x1000 | (0x1000 - 60)
+    assert udf._timestamp(struct.pack("<HhBBBBBBBB", plus_one_hour, 1, 1, 1, 0, 0, 0, 0, 0, 0)) is None
+    assert udf._timestamp(struct.pack("<HhBBBBBBBB", minus_one_hour, 9999, 12, 31, 23, 59, 0, 0, 0, 0)) is None
+    assert udf._timestamp(struct.pack("<HhBBBBBBBB", plus_one_hour, 1, 1, 2, 0, 0, 0, 0, 0, 0)) is not None
+    assert udf._timestamp(struct.pack("<HhBBBBBBBB", minus_one_hour, 9999, 12, 31, 22, 0, 0, 0, 0, 0)) is not None
+
+
+class _SharedListingReader:
+    """Stands in for ``udf._Reader``: the root lists COUNT directories that all share one listing of COUNT
+    identifiers naming the root again."""
+
+    COUNT = 300
+    parsed: list = []  # replaced by each test (monkeypatch)
+
+    def __init__(self, data, volume, budget):
+        self.budget = budget
+
+    def physical(self, ref, block):
+        return block * 2048
+
+    def node(self, ref, block):
+        type(self).parsed.append(block)
+        return udf._Node(udf.FT_DIRECTORY, 0, [], None, None, 0o755, block * 2048)
+
+    def listing(self, node):
+        if node.location == 0:
+            return [(f"d{i:05d}", udf.FID_DIRECTORY, 0, i + 1) for i in range(self.COUNT)]
+        return [(f"r{i:05d}", udf.FID_DIRECTORY, 0, 0) for i in range(self.COUNT)]
+
+
+def _shared_listing_volume():
+    return udf.Volume(2048, "2.01", "", "", {}, [], (0, 0), [])
+
+
+def test_udf_listing_shared_by_many_directories_is_not_reparsed(monkeypatch):
+    monkeypatch.setattr(udf, "_Reader", _SharedListingReader)
+    monkeypatch.setattr(_SharedListingReader, "parsed", [])
+    sink = Collector(Budget(1 << 20))
+    assert udf.extract_into(b"", _shared_listing_volume(), sink) == 0
+    assert list(sink.entries) == [] and len(sink.entries.directories) == 300
+    assert len(_SharedListingReader.parsed) == 301  # the root and each directory once, not 90,301 times
+    assert udf.count_files(b"", _shared_listing_volume()) == 0
+
+
+def test_udf_listings_repeating_entries_stop_the_walk(monkeypatch):
+    monkeypatch.setattr(udf, "_Reader", _SharedListingReader)
+    monkeypatch.setattr(_SharedListingReader, "parsed", [])
+    monkeypatch.setattr(udf, "MAX_ENTRIES", 10)
+    sink = Collector(Budget(1 << 20))
+    udf.extract_into(b"", _shared_listing_volume(), sink)
+    (entry,) = sink.entries
+    assert entry.name == "/" and entry.error.endswith("the walk stopped")
+
+
+def test_udf_walk_polls_for_cancellation(monkeypatch):
+    from container_pack.core.errors import Cancelled
+    from container_pack.core.limits import cancellation
+
+    monkeypatch.setattr(udf, "_Reader", _SharedListingReader)
+    monkeypatch.setattr(_SharedListingReader, "parsed", [])
+    with cancellation(lambda: True):
+        with pytest.raises(Cancelled):
+            udf.extract_into(b"", _shared_listing_volume(), Collector(Budget(1 << 20)))
+
+
+def _linear_metadata_offset(extents, wanted):
+    position = 0
+    for offset, length, _kind in extents:
+        if position <= wanted < position + length:
+            if offset < 0:
+                raise ParseError("UDF: metadata block lies in an unrecorded extent")
+            return offset + wanted - position
+        position += length
+    raise ParseError("outside the metadata file")
+
+
+def test_udf_metadata_lookup_matches_a_linear_search():
+    data = v.load("udf_win_2.50.img")
+    volume = udf.parse(data)
+    reader = udf._Reader(data, volume, Budget(1 << 20))
+    reader.physical(1, 0)
+    for extents in (reader._meta_extents[1], [(4096, 512, 0), (-1, 1024, 1), (9000, 1536, 0), (20000, 512, 0)]):
+        reader._meta_extents[1] = extents
+        total = sum(length for _offset, length, _kind in extents)
+        for block in range(total // volume.block_size + 3):
+            try:
+                expected = _linear_metadata_offset(extents, block * volume.block_size)
+            except ParseError as exc:
+                with pytest.raises(ParseError, match=str(exc).split(":")[-1].strip()):
+                    reader.physical(1, block)
+                continue
+            assert reader.physical(1, block) == expected

@@ -226,3 +226,40 @@ def test_decompressor_overflow_reports_the_shared_limit():
             decompress.inflate(blob, 5000, Budget(100), "blob", wbits=15)
         out, done = decompress.inflate(zlib.compress(b"x" * 900), 900, Budget(1 << 20), "small", wbits=15)
         assert out == b"x" * 900 and done and shared.inflated == 900
+
+
+# -- windowed searches -------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("window", [1, 2, 3, 5, 8, 64, 1 << 20])
+def test_windowed_find_and_rfind_equal_the_whole_buffer_search(monkeypatch, window):
+    import random
+
+    from container_pack.core import reader
+
+    monkeypatch.setattr(reader, "FIND_WINDOW", window)
+    rng = random.Random(window)
+    for _ in range(400):
+        data = bytes(rng.choice(b"ab") for _ in range(rng.randint(0, 40)))
+        needle = bytes(rng.choice(b"ab") for _ in range(rng.randint(0, 6)))
+        start = rng.choice([0, None, rng.randint(-50, 50)])
+        end = rng.choice([None, rng.randint(-50, 50)])
+        args = (start or 0, end) if start is not None else ()
+        assert reader.find(data, needle, *args) == data.find(needle, *args), (data, needle, args)
+        assert reader.rfind(data, needle, *args) == data.rfind(needle, *args), (data, needle, args)
+
+
+def test_windowed_find_polls_between_windows(monkeypatch):
+    from container_pack.core import reader
+    from container_pack.core.errors import Cancelled
+    from container_pack.core.limits import cancellation
+
+    data = bytes(100) + b"MAGIC"
+    assert reader.find(data, b"MAGIC") == 100 and reader.rfind(data, b"\x00\x00") == 98
+    monkeypatch.setattr(reader, "FIND_WINDOW", 10)
+    with cancellation(lambda: True):
+        assert reader.find(data, b"\x00") == 0  # found in the first window: no poll needed
+        with pytest.raises(Cancelled):
+            reader.find(data, b"MAGIC")
+        with pytest.raises(Cancelled):
+            reader.rfind(data, b"\xff")

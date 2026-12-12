@@ -1,9 +1,15 @@
+# Container Formats Pack is a Binary Ninja plugin, not an installable Python distribution.
+# This file only configures the development tools.
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "--import-mode=importlib -q"
 
 [tool.coverage.run]
 source = ["container_pack/core"]
+branch = true
 
 [tool.coverage.report]
+include = ["container_pack/core/*"]
+fail_under = 90
 show_missing = true

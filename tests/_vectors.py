@@ -1,4 +1,4 @@
-"""Known-answer vectors produced by authoritative tools (see ``vectors/SOURCES.txt``).
+"""Known-answer vectors produced by the reference tools of each format (see ``vectors/PROVENANCE.md``).
 
 ``load(name)`` returns the vector bytes (transparently decompressing the
 ``.xz`` copies used for large, mostly-empty images).  ``SOURCE_FILES`` is the
@@ -62,21 +62,11 @@ POSIX_FILES = dict(SOURCE_FILES, **{
 
 from _code_sample import code_sample  # noqa: E402  (deterministic machine-code-like sample)
 
-#: code.bin in the 7z vectors made with branch filters, BCJ2, PPMd and AES (plus the tree above).
+#: code.bin in the 7z vectors made with branch filters, BCJ2 and AES (plus the tree above).
 CODE = code_sample()
 CODE_FILES = dict(SOURCE_FILES, **{"code.bin": CODE})
 
 
-def _stress_words() -> bytes:
-    rng = random.Random(7)
-    "".join("line %05d: %s\n" % (i, "abcdefghijklmnopqrstuvwxyz"[i % 26] * (i % 37)) for i in range(4000))
-    bytes(rng.getrandbits(8) for _ in range(30000))
-    words = ["".join(rng.choice("etaoinshrdlu") for _ in range(rng.randint(1, 9))) for _ in range(500)]
-    return " ".join(rng.choice(words) for _ in range(40000)).encode("ascii")
-
-
-#: words60k.txt in 7z_ppmd_restart.7z (PPMd order 32 with 64 KiB of model memory: many restarts).
-PPMD_WORDS = _stress_words()[:60000]
 #: rand.bin in the cab_lzx15 / cab_lzx21 vectors.
 def _cab_rand() -> bytes:
     rng = random.Random(99)
