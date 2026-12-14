@@ -222,6 +222,8 @@ def parse_blocks(data: bytes) -> Tuple[List[Block], int]:
     blocks: List[Block] = []
     skipped = 0
     for index in range(len(data) // BLOCK_SIZE):
+        if not (index + 1) & 0xFFF:
+            check_cancelled()
         base = index * BLOCK_SIZE
         if not _valid_block(data, base):
             skipped += 1

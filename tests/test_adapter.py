@@ -584,3 +584,12 @@ def test_directories_differing_only_in_unicode_form_are_one_folder(tmp_path):
                                                                        ("cafe\u0301", None), ("\u03c3x", None),
                                                                        ("\u03c2X", None)])
     assert result.directories == 2
+
+
+def test_directory_creation_polls_progress(tmp_path):
+    directories = [(f"d{i:04d}", None) for i in range(1000)]
+    polled = []
+    result = adapter.write_entries([], str(tmp_path), "box", directories,
+                                   progress=lambda done, total: polled.append((done, total)) or False)
+    assert polled == [(0, 0)] and result.cancelled
+    assert result.directories == 255  # all 1,000 folders were created without a single poll before

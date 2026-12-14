@@ -216,3 +216,13 @@ def test_info_skips_malformed_nodes():
     header = {"files": {"bad": "x", "ok": {"size": 1, "offset": "0"}}}
     rows = dict(asar.info(b.asar_pack(header, b"z")))
     assert rows["Files"] == "1" and rows["Directories"] == "0"
+
+
+def test_header_scan_polls_for_cancellation():
+    from container_pack.core.limits import cancellation
+
+    image = b.asar_pack({"files": {"a": {"size": 0, "offset": "0", "x": "\\" * 300_000}}}, b"")
+    calls = []
+    with cancellation(lambda: calls.append(1) is not None):
+        asar.read_header(image)
+    assert len(calls) >= 8  # once per 65,536 quotes, backslashes and brackets

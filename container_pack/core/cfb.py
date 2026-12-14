@@ -81,6 +81,9 @@ _VT_I2, _VT_I4, _VT_BSTR, _VT_BOOL, _VT_UI4, _VT_LPSTR, _VT_LPWSTR, _VT_FILETIME
 MAX_PROPERTIES = 256
 #: Characters (bytes of a code-page string) decoded per string property value.
 MAX_PROPERTY_TEXT = 4096
+#: Bytes of a property-set stream read for :func:`info` (MAX_PROPERTIES strings of MAX_PROPERTY_TEXT
+#: UTF-16 characters fit; the stream itself may claim the whole file).
+MAX_PROPERTY_STREAM = 4 << 20
 
 
 @dataclass(frozen=True)
@@ -370,16 +373,20 @@ class CompoundFile:
             self._minifat = words
         return self._mini_stream, self._minifat
 
-    def read_stream(self, entry: DirEntry) -> bytes:
-        """The stream's bytes; :class:`ParseError` if its chain is broken or too short."""
+    def read_stream(self, entry: DirEntry, limit: Optional[int] = None) -> bytes:
+        """The stream's bytes (only its first *limit* bytes with one).
+
+        :class:`ParseError` if its chain is broken or too short.
+        """
         if entry.size == 0:
             return b""
+        want = entry.size if limit is None else min(entry.size, limit)
         if entry.size < self.mini_cutoff:
             mini_stream, minifat = self._mini()
             max_possible = len(mini_stream)
             if entry.size > max_possible:
                 raise ParseError(f"stream claims {entry.size} bytes but the mini stream holds {max_possible}")
-            needed = (entry.size + self.mini_size - 1) // self.mini_size
+            needed = (want + self.mini_size - 1) // self.mini_size
             sectors = self.chain(entry.start, minifat, needed, "mini stream chain", self.mini_size)
             pieces = []
             for index in sectors:
@@ -388,16 +395,16 @@ class CompoundFile:
                 if len(piece) < self.mini_size and index != sectors[-1]:
                     raise ParseError("mini sector lies outside the mini stream")
                 pieces.append(piece)
-            out = b"".join(pieces)[:entry.size]
+            out = b"".join(pieces)[:want]
         else:
             max_possible = self.num_sectors * self.sector_size
             if entry.size > max_possible:
                 raise ParseError(f"stream claims {entry.size} bytes but the file holds {max_possible}")
-            needed = (entry.size + self.sector_size - 1) // self.sector_size
+            needed = (want + self.sector_size - 1) // self.sector_size
             sectors = self.chain(entry.start, self.fat, needed, "stream chain")
-            out = b"".join(self.sector(s) for s in sectors)[:entry.size]
-        if len(out) < entry.size:
-            raise ParseError(f"sector chain ends after {len(out)} of {entry.size} bytes")
+            out = b"".join(self.sector(s) for s in sectors)[:want]
+        if len(out) < want:
+            raise ParseError(f"sector chain ends after {len(out)} of {want} bytes")
         return out
 
     def stream_offset(self, entry: DirEntry) -> Optional[int]:
@@ -537,7 +544,7 @@ def info(data: bytes) -> List[Tuple[str, str]]:
             continue
         decoded.add(entry.name)
         try:
-            rows.extend(_property_rows(cfb.read_stream(entry),
+            rows.extend(_property_rows(cfb.read_stream(entry, MAX_PROPERTY_STREAM),
                                        _SUMMARY_NAMES if entry.name == SUMMARY else _DOC_SUMMARY_NAMES))
         except ParseError:
             continue

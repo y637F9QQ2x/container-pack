@@ -595,3 +595,47 @@ def test_fuzz_udf_virtual_allocation_table(region):
     seed = bytes(data[:vat + 2048])  # the VAT file entry is the last recorded sector
     start = lvds[0] if region == "logical volume descriptor" else vat
     assert _fuzz.run(iso, [seed], focus=(start, start + 2048)) == _fuzz.ITERATIONS
+
+
+class _LargeDirectoriesReader(_SharedListingReader):
+    """The root lists COUNT distinct directories, and every directory claims the whole 1 MiB image."""
+
+    listed: list = []  # replaced by each test (monkeypatch)
+
+    def node(self, ref, block):
+        return udf._Node(udf.FT_DIRECTORY, 1 << 20, [], None, None, 0o755, block * 2048)
+
+    def listing(self, node):
+        type(self).listed.append(node.location)
+        if node.location == 0:
+            return [(f"d{i:05d}", udf.FID_DIRECTORY, 0, i + 1) for i in range(self.COUNT)]
+        return []
+
+
+def test_udf_directory_bytes_listed_are_bounded(monkeypatch):
+    monkeypatch.setattr(udf, "_Reader", _LargeDirectoriesReader)
+    monkeypatch.setattr(_LargeDirectoriesReader, "listed", [])
+    sink = Collector(Budget(1 << 20))
+    udf.extract_into(bytes(1 << 20), _shared_listing_volume(), sink)
+    assert len(_LargeDirectoriesReader.listed) <= 6  # all 301 directories (301 MiB) before
+    assert any(entry.error.startswith("directory listings cover more data") for entry in sink.entries)
+
+
+def _deleted_fid() -> bytes:
+    raw = bytearray(40)  # a 38-byte identifier without a name, padded to 4 bytes
+    struct.pack_into("<H", raw, 0, udf.TAG_FID)
+    raw[18] = udf.FID_DELETED
+    raw[4] = (sum(raw[0:4]) + sum(raw[5:16])) & 0xFF
+    return bytes(raw)
+
+
+def test_udf_listing_polls_for_cancellation():
+    from container_pack.core.limits import cancellation
+
+    raw = _deleted_fid() * 20_000
+    reader = udf._Reader(raw, _shared_listing_volume(), Budget(1 << 30))
+    node = udf._Node(udf.FT_DIRECTORY, len(raw), [], raw, None, 0o755, 0)
+    calls = []
+    with cancellation(lambda: calls.append(1) is not None):
+        assert reader.listing(node) == []
+    assert len(calls) >= 4  # once per 4096 identifiers

@@ -305,3 +305,18 @@ def test_valid_files_stay_within_the_chain_budget():
         parsed.read_stream(entry)
         parsed.stream_offset(entry)
     assert 0 < parsed._chain_work <= parsed._chain_limit // 2
+
+
+def test_info_reads_only_a_prefix_of_property_set_streams(monkeypatch):
+    data = b.cfb_image({"\x05SummaryInformation": bytes(6 << 20)})
+    sizes = []
+    real = cfb.CompoundFile.read_stream
+
+    def recording(self, entry, *args):
+        out = real(self, entry, *args)
+        sizes.append(len(out))
+        return out
+
+    monkeypatch.setattr(cfb.CompoundFile, "read_stream", recording)
+    cfb.info(data)
+    assert sizes and max(sizes) <= 4 << 20  # the whole 6 MiB stream before

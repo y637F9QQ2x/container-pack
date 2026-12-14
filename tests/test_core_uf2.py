@@ -298,3 +298,14 @@ def test_fuzz():
         b.uf2_block(0, b"a") + b.uf2_block(0x8000, b"b" * 476),
     ]
     assert _fuzz.run(uf2, seeds) == _fuzz.ITERATIONS
+
+
+def test_block_parsing_polls_for_cancellation():
+    from container_pack.core.limits import cancellation
+
+    data = b.uf2_image(bytes(256 * 10_000), 0x1000)
+    calls = []
+    with cancellation(lambda: calls.append(1) is not None):
+        blocks, skipped = uf2.parse_blocks(data)
+    assert len(blocks) == 10_000 and skipped == 0
+    assert len(calls) >= 2  # once per 4096 blocks

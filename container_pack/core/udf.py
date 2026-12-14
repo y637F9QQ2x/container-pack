@@ -372,7 +372,11 @@ class _Reader:
         raw = self.content(node)
         result = []
         pos = 0
+        seen = 0
         while pos + 38 <= len(raw):
+            seen += 1
+            if not seen & 0xFFF:
+                check_cancelled()
             if struct.unpack_from("<H", raw, pos)[0] != TAG_FID or not _tag_ok(raw[pos:pos + 16]):
                 raise ParseError(f"UDF: bad file identifier descriptor in directory at {node.location:#x}")
             characteristics = raw[pos + 18]
@@ -571,9 +575,17 @@ def extract_into(data: bytes, volume: Volume, sink: Collector, prefix: str = "",
     visited = {root.location}
     stack: List[Tuple[_Node, str, int]] = [(root, prefix, 0)]
     processed = 0  # identifiers handled: a valid tree has one per file or directory
+    # directory bytes listed: distinct directories of a valid image fit in the image (many may share one extent)
+    listed = 0
+    list_limit = 4 * len(data) + (1 << 20)
     stopped = False
     while stack and not stopped:
         directory, path, depth = stack.pop()
+        if directory.size <= len(data):  # a larger one is rejected by listing() without being read
+            listed += directory.size
+        if listed > list_limit:
+            sink.fail(prefix + "/", "directory listings cover more data than a valid image can; the walk stopped")
+            break
         try:
             children = reader.listing(directory)
         except LimitError:

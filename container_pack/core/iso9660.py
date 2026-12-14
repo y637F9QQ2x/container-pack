@@ -40,7 +40,7 @@ import datetime
 import struct
 from dataclasses import dataclass, field
 from types import MappingProxyType
-from typing import Callable, Dict, Iterator, List, Optional, Set, Tuple
+from typing import Callable, Dict, Iterable, Iterator, List, Optional, Set, Tuple
 
 from . import udf
 from .errors import LimitError, ParseError
@@ -139,6 +139,7 @@ class _Session:
     enhanced: Optional[Volume] = None
     boot_catalog: Optional[int] = None
     problems: List[str] = field(default_factory=list)
+    descriptors: int = 0  # descriptors examined (the terminator included)
 
 
 S_IFMT = 0o170000
@@ -193,6 +194,7 @@ def _session(data: bytes, first: int) -> _Session:
         offset = (first + index) * SECTOR
         if offset + SECTOR > len(data) or data[offset + 1:offset + 6] != STANDARD_ID:
             break
+        session.descriptors += 1
         kind = data[offset]
         if kind == VD_TERMINATOR:
             break
@@ -221,7 +223,10 @@ def _sessions(data: bytes) -> List[_Session]:
     sessions = [first]
     position = (FIRST_DESCRIPTOR + 1) * SECTOR
     marker = bytes([VD_PRIMARY]) + STANDARD_ID + b"\x01"
-    while len(sessions) < MAX_SESSIONS:
+    # descriptors all rejected candidates may examine: an image of nothing but primary descriptors would
+    # otherwise cost (sectors x MAX_DESCRIPTORS)
+    rejected_room = 4 * MAX_DESCRIPTORS * MAX_SESSIONS
+    while len(sessions) < MAX_SESSIONS and rejected_room > 0:
         hit = find(data, marker, position)  # windowed: no single search over the whole image
         if hit < 0:
             break
@@ -236,7 +241,9 @@ def _sessions(data: bytes) -> List[_Session]:
         try:
             candidate = _session(data, sector)
         except ParseError:
+            rejected_room -= MAX_DESCRIPTORS  # how many were read before the failure is unknown
             continue
+        rejected_room -= candidate.descriptors
         primary = candidate.primary
         # A later session addresses the whole disc: its root directory lies after its own descriptors and
         # starts with a "." record pointing at itself.  A nested ISO image stored as a file uses addresses
@@ -247,6 +254,7 @@ def _sessions(data: bytes) -> List[_Session]:
         if root + MIN_RECORD > len(data) or data[root] < MIN_RECORD or _u32(data, root + 2) != primary.root_extent:
             continue
         sessions.append(candidate)
+        rejected_room += candidate.descriptors  # accepted, not rejected
         position = (sector + 1) * SECTOR
     return sessions
 
@@ -306,18 +314,28 @@ def detect(data: bytes) -> bool:
         return False
 
 
-def _read_directory(data: bytes, volume: Volume, extent: int, size: int) -> Tuple[List[_Record], str]:
+def _directory_records(data: bytes, volume: Volume, extent: int, size: int, problems: List[str],
+                       build: bool = True) -> Iterator[_Record]:
+    """The records of a directory extent, one at a time (an extent may cover the whole image).
+
+    A problem with the extent is appended to *problems* once the records
+    run out.  With *build* false nothing is yielded: only the problem is found.
+    """
     start = extent * volume.block_size
     if start >= len(data):
-        return [], "directory extent lies outside the image"
+        problems.append("directory extent lies outside the image")
+        return
     end = start + size
     problem = ""
     if end > len(data):
         problem = "directory runs past the end of the image"
         end = len(data)
-    records: List[_Record] = []
     pos = start
+    seen = 0
     while pos < end:
+        seen += 1
+        if not seen & 0xFFF:
+            check_cancelled()
         length = data[pos]
         if length == 0:  # records never cross a sector; the rest of this one is padding
             pos = (pos // SECTOR + 1) * SECTOR
@@ -330,7 +348,10 @@ def _read_directory(data: bytes, volume: Volume, extent: int, size: int) -> Tupl
             problem = problem or f"directory record at {pos:#x} has an oversized name"
             break
         su_start = 33 + name_len + (0 if name_len % 2 else 1)
-        records.append(_Record(
+        if not build:
+            pos += length
+            continue
+        yield _Record(
             offset=pos,
             extent=_u32(data, pos + 2),
             size=_u32(data, pos + 10),
@@ -341,9 +362,25 @@ def _read_directory(data: bytes, volume: Volume, extent: int, size: int) -> Tupl
             system_use=data[pos + su_start:pos + length] if su_start < length else b"",
             xar=data[pos + 1],
             recorded=_record_time(data[pos + 18:pos + 25]),
-        ))
+        )
         pos += length
-    return records, problem
+    if problem:
+        problems.append(problem)
+
+
+def _directory_problem(data: bytes, volume: Volume, extent: int, size: int) -> str:
+    """The problem of a directory extent ("" for none), found without building its records."""
+    problems: List[str] = []
+    for _record in _directory_records(data, volume, extent, size, problems, build=False):
+        pass  # pragma: no cover - nothing is yielded without build
+    return problems[0] if problems else ""
+
+
+def _read_directory(data: bytes, volume: Volume, extent: int, size: int) -> Tuple[List[_Record], str]:
+    """Every record of a directory extent and its problem ("" for none)."""
+    problems: List[str] = []
+    records = list(_directory_records(data, volume, extent, size, problems))
+    return records, problems[0] if problems else ""
 
 
 def _dot_size(data: bytes, volume: Volume, extent: int) -> Optional[int]:
@@ -549,7 +586,7 @@ class _Walker:
         self.sink.add(name, blob, offset, ", ".join(notes), mtime=parts[-1].recorded,
                       mode=mode & 0o7777 if mode is not None else None)
 
-    def entries(self, path: str, records: List[_Record], with_dirs: bool) -> List[Tuple[int, int, str]]:
+    def entries(self, path: str, records: Iterable[_Record], with_dirs: bool) -> List[Tuple[int, int, str]]:
         """Emit the files among *records*; return the subdirectories as (extent, size, path)."""
         subdirs: List[Tuple[int, int, str]] = []
         pending_name = ""
@@ -628,9 +665,12 @@ class _Walker:
             extent, size, path, depth = stack.pop()
             if not self._directory_charged(path, extent, size):
                 break
-            records, problem = _read_directory(self.data, volume, extent, size)
+            # the problem first (as a listing reports it), then the records one at a time: a directory
+            # extent may cover the whole image and is never held as a list
+            problem = _directory_problem(self.data, volume, extent, size)
             if problem:
                 self._problem(path, problem)
+            records = _directory_records(self.data, volume, extent, size, [])
             children = []
             for child_extent, child_size, child_path in self.entries(path, records, True):
                 if child_extent in visited:
@@ -654,10 +694,10 @@ class _Walker:
                 continue
             if not self._directory_charged(path, extent, size):
                 break
-            records, problem = _read_directory(self.data, self.volume, extent, size)
+            problem = _directory_problem(self.data, self.volume, extent, size)
             if problem:
                 self._problem(path, problem)
-            self.entries(path, records, False)
+            self.entries(path, _directory_records(self.data, self.volume, extent, size, []), False)
 
 
 def _path_table_records(data: bytes, volume: Volume) -> Iterator[Tuple[int, str, int]]:

@@ -27,7 +27,7 @@ import struct
 from typing import Any, Dict, Iterator, List, Tuple
 
 from .errors import ParseError
-from .limits import DEFAULT_MAX_DECOMP, MAX_DEPTH, MAX_ENTRIES, Budget, Collector, entry_cap, size_text
+from .limits import DEFAULT_MAX_DECOMP, MAX_DEPTH, MAX_ENTRIES, Budget, Collector, check_cancelled, entry_cap, size_text
 from .model import Entry
 from .names import join, printable
 from .reader import as_bytes
@@ -74,7 +74,9 @@ def _check_nesting(raw: bytes) -> None:
     depth = containers = 0
     in_string = False
     skip = -1  # the position right after a backslash inside a string (an escaped byte)
-    for match in _SPECIAL.finditer(raw):
+    for index, match in enumerate(_SPECIAL.finditer(raw), 1):
+        if not index & 0xFFFF:  # a 32 MiB header can hold tens of millions of matches
+            check_cancelled()
         pos = match.start()
         char = raw[pos]
         if in_string:

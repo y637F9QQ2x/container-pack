@@ -467,12 +467,17 @@ def _filetime(value: int) -> Optional[float]:
 def _read_files(reader: _Reader, header_size: int) -> List[_File]:
     count = reader.num(min(MAX_ENTRIES, 8 * header_size + 8), "files")
     empty_stream = [False] * count
+    empty_count = 0  # sum(empty_stream), counted once: a header may repeat kEmptyFile/kAnti many times
     empty_file: List[bool] = []
     anti: List[bool] = []
     names: Optional[List[str]] = None
     attributes: List[Optional[int]] = [None] * count
     mtimes: List[Optional[float]] = [None] * count
+    properties = 0
     while True:
+        properties += 1
+        if not properties & 0xFFF:
+            check_cancelled()
         kind = reader.number()
         if kind == K_END:
             break
@@ -481,12 +486,13 @@ def _read_files(reader: _Reader, header_size: int) -> List[_File]:
         reader.skip(size)
         if kind == K_EMPTY_STREAM:
             empty_stream = prop.bits(count)
+            empty_count = sum(empty_stream)
             empty_file = []
             anti = []
         elif kind == K_EMPTY_FILE:
-            empty_file = prop.bits(sum(empty_stream))
+            empty_file = prop.bits(empty_count)
         elif kind == K_ANTI:
-            anti = prop.bits(sum(empty_stream))
+            anti = prop.bits(empty_count)
         elif kind == K_NAME:
             if prop.u8():
                 raise ParseError("external file names are not supported")
@@ -553,6 +559,7 @@ def derive_key(password: str, salt: bytes, cycles: int) -> bytes:
     total = 1 << cycles
     pack = struct.Struct("<Q").pack
     for start in range(0, total, 4096):
+        check_cancelled()
         digest.update(b"".join(prefix + pack(i) for i in range(start, min(total, start + 4096))))
     return digest.digest()
 
@@ -625,8 +632,10 @@ def _run_coder(coder: _Coder, inputs: Sequence[bytes], size: int, budget: Budget
         if len(source) < size:
             raise ParseError(f"{what}: stored data is shorter than {size} bytes")
         return source[:size]
+    # liblzma allocates the whole dictionary up front: never larger than what the budget lets the decoder produce
+    dict_cap = min(size, budget.inflate_room + 1)
     if method == M_LZMA:
-        out, _complete = decompress.lzma_raw(source, size, budget, [decompress.lzma1_options(coder.props, size)],
+        out, _complete = decompress.lzma_raw(source, size, budget, [decompress.lzma1_options(coder.props, dict_cap)],
                                              what, truncate=True)
         if len(out) != size:
             raise ParseError(f"{what}: LZMA data ends after {len(out)} of {size} bytes")
@@ -634,8 +643,8 @@ def _run_coder(coder: _Coder, inputs: Sequence[bytes], size: int, budget: Budget
     if method == M_LZMA2:
         if len(coder.props) != 1:
             raise ParseError("invalid LZMA2 properties")
-        out, _complete = decompress.lzma_raw(source, size, budget, [decompress.lzma2_options(coder.props[0], size)],
-                                             what)
+        out, _complete = decompress.lzma_raw(source, size, budget,
+                                             [decompress.lzma2_options(coder.props[0], dict_cap)], what)
         return out
     if method == M_DEFLATE:
         return decompress.inflate(source, size, budget, what, wbits=-15)[0]

@@ -605,3 +605,49 @@ def test_path_table_parsing_polls_for_cancellation():
             iso.parse_path_table(image, volume)
         with pytest.raises(Cancelled):
             sum(1 for _record in iso._path_table_records(image, volume))
+
+
+# -- work bounds: session candidates, directory extents covering the image ----------------------------------
+
+
+def _primary_descriptor(root_extent: int, root_size: int) -> bytes:
+    image = b.iso_image({"a.txt": b"a"})
+    pvd = bytearray(image[16 * 2048:17 * 2048])
+    _patch_u32_both(pvd, 156 + 2, root_extent)
+    _patch_u32_both(pvd, 156 + 10, root_size)
+    _patch_u32_both(pvd, 132, 0)  # no path table
+    return bytes(pvd)
+
+
+def test_rejected_session_candidates_are_bounded(monkeypatch):
+    # 4 MiB of primary descriptors whose root lies before them: every sector is a rejected session candidate
+    data = _primary_descriptor(1, 2048) * 2048
+    examined = []
+    real = iso._volume
+    monkeypatch.setattr(iso, "_volume", lambda *args, **kwargs: examined.append(1) or real(*args, **kwargs))
+    assert len(iso._sessions(data)) == 1
+    assert len(examined) <= 4 * iso.MAX_DESCRIPTORS * iso.MAX_SESSIONS + 2 * iso.MAX_DESCRIPTORS  # 500,000 before
+    unparsable = bytearray(_primary_descriptor(1, 2048))
+    struct.pack_into("<HH", unparsable, 128, 3, 0x0300)  # logical block size 3 (both byte orders)
+    terminator = bytes([255]) + b"CD001" + bytes([1]) + bytes(2041)
+    data = _primary_descriptor(1, 2048) * 17 + terminator + bytes(22 * 2048) + bytes(unparsable)  # at sector 40
+    assert len(iso._sessions(data)) == 1
+
+
+def test_directory_extent_covering_the_image_is_not_held_as_a_list():
+    record = bytearray(34)
+    record[0] = 34
+    record[32] = 1  # a "." record (name 0x00), which the walk skips
+    sectors = 1024
+    terminator = bytearray(2048)
+    terminator[0:7] = b"\xffCD001\x01"
+    data = (bytes(16 * 2048) + _primary_descriptor(18, sectors * 2048) + bytes(terminator)
+            + (bytes(record) * 60 + bytes(8)) * sectors)
+    tracemalloc.start()
+    try:
+        entries = iso.extract(data)
+        _current, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert not any(entry.ok for entry in entries)
+    assert peak < 4 << 20  # about 12 MiB of record objects for this 2 MiB directory before

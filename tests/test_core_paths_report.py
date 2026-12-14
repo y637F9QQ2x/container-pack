@@ -488,3 +488,30 @@ def test_scan_and_detect_propagate_cancellation(monkeypatch):
         with pytest.raises(Cancelled):  # PyInstaller's cookie search polls; the cancel is not swallowed
             registry.detect(b"plain data that is no container" * 10)
     assert registry.detect(b"plain data that is no container" * 10) == []
+
+
+def test_scan_ignores_a_stray_7z_signature_constant():
+    # the LZMA SDK keeps the 7z signature as a constant: in a self-extractor's .rdata it precedes the archive
+    import struct
+
+    archive = b.sevenzip_image([("a.txt", b"hello")])
+    stray = b.SEVENZIP_SIGNATURE + b"\x00\x00" + struct.pack("<IQQ", 0x12345678, 0x7FF600001000, 0x40)
+    data = b"MZ" + b"\xcc" * 1000 + stray + b"\xcc" * 4500 + archive
+    hits = registry.scan(data)
+    # the stray constant was reported, and its garbage extent hid the real archive
+    assert [(hit.offset, hit.format.name) for hit in hits] == [(len(data) - len(archive), "7z")]
+
+
+def test_plan_memory_grows_with_the_name_text_only():
+    import tracemalloc
+
+    names_ = ["/".join(f"{i:06d}" + "x" * 114 for _ in range(31)) + "/f" for i in range(400)]
+    text = sum(len(name) for name in names_)
+    tracemalloc.start()
+    try:
+        planned = outpaths.plan(names_)
+        _current, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert planned == names_
+    assert peak < 6 * text  # every full directory prefix was stored (about 20 times the text) before

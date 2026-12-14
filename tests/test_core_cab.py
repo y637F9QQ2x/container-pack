@@ -394,3 +394,42 @@ def test_fuzz_folders_sharing_data_blocks():
         b.cab_image([(0, [("a", b"a" * 40000), ("b", b"b")]), (0, [("c", b"c" * 100)]), (1, [("d", b"d" * 70)])]),
     ]
     assert _fuzz.run(cab, seeds) == _fuzz.ITERATIONS
+
+
+class _CountingBlock:
+    """A kept CFDATA block that counts how often its folder position is read."""
+
+    reads = 0
+
+    def __init__(self, block):
+        self._block = block
+
+    @property
+    def start(self):
+        type(self).reads += 1
+        return self._block.start
+
+    def __getattr__(self, name):
+        return getattr(self._block, name)
+
+
+def test_stored_file_offsets_are_found_by_bisection(monkeypatch):
+    import dataclasses
+    import types
+
+    count = 2000
+    files = b"".join(struct.pack("<IIHHHH", 2, index % (count - 1), 0, 0x5B21, 0x6000, 0x20)
+                     + f"f{index:05d}".encode() + b"\x00" for index in range(count))
+    files_offset = 36 + 8
+    data_offset = files_offset + len(files)
+    chain = b"".join(struct.pack("<IHH", 0, 1, 1) + b"x" for _ in range(count))
+    header = struct.pack("<4sIIIIIBBHHHHH", b"MSCF", 0, data_offset + len(chain), 0, files_offset, 0, 3, 1, 1,
+                         count, 0, 0x1234, 0)
+    data = header + struct.pack("<IHH", data_offset, count, cab.COMP_NONE) + files + chain
+    monkeypatch.setattr(_CountingBlock, "reads", 0)
+    monkeypatch.setattr(cab, "dataclasses", types.SimpleNamespace(
+        replace=lambda block, **changes: _CountingBlock(dataclasses.replace(block, **changes))))
+    entries = cab.extract(data)
+    assert len(entries) == count and all(entry.ok and entry.data == b"xx" for entry in entries)
+    assert all(entry.offset is None for entry in entries)  # every file spans two blocks
+    assert _CountingBlock.reads <= 16 * count  # every block for every file (4,000,000 reads) before

@@ -449,3 +449,59 @@ def test_fuzz_overlapping_entries():
     seeds = [_overlapping_package(40, b"r" * 300), _overlapping_package(40, zlib.compress(b"z" * 900), 1, 900),
              b.pyinstaller_image([("PYZ-00.pyz", pyz, "z", False), ("tail", b"t" * 40, "x", True)])]
     assert _fuzz.run(pyi, seeds) == _fuzz.ITERATIONS
+
+
+# -- work bounds: many cookies, large TOCs, oversized PYZ entries -------------------------------------------
+
+
+def _bad_toc_cookies(entries: int, cookies: int, shift: bool) -> bytes:
+    """*entries* valid TOC entries and a truncated one, then *cookies* 2.0 cookies whose TOCs all end in it.
+
+    With *shift* each cookie's TOC starts one entry later than the previous one; otherwise all share one TOC.
+    """
+    toc = struct.pack("!IIIIBc", 18, 0, 0, 0, 0, b"x") * entries + bytes(17)
+    out = bytearray(toc)
+    for index in range(cookies):
+        start = 18 * index if shift else 0
+        out += struct.pack("!8sIIii", pyi.MAGIC, len(out) + 24, start, len(toc) - start, 310)  # package at 0
+    return bytes(out)
+
+
+def _record_toc_lengths(monkeypatch):
+    parsed = []
+    real = pyi._toc
+    monkeypatch.setattr(pyi, "_toc", lambda data, start, length, package:
+                        parsed.append(length) or real(data, start, length, package))
+    return parsed
+
+
+def test_cookies_sharing_one_bad_toc_parse_it_once(monkeypatch):
+    parsed = _record_toc_lengths(monkeypatch)
+    assert not pyi.detect(_bad_toc_cookies(1000, 32, shift=False))
+    assert len(parsed) == 1  # once per cookie (32 times) before
+
+
+def test_toc_bytes_parsed_across_cookies_are_bounded(monkeypatch):
+    data = _bad_toc_cookies(100_000, 32, shift=True)
+    parsed = _record_toc_lengths(monkeypatch)
+    assert not pyi.detect(data)
+    assert sum(parsed) <= 2 * len(data) + (1 << 20)  # 32 TOCs of 1.8 MB before
+
+
+def test_toc_parsing_polls_for_cancellation():
+    from container_pack.core.limits import cancellation
+
+    toc = struct.pack("!IIIIBc", 18, 0, 0, 0, 0, b"x") * 20_000
+    calls = []
+    with cancellation(lambda: calls.append(1) is not None):
+        assert len(pyi._toc(toc, 0, len(toc), 0)) == 20_000
+    assert len(calls) >= 4
+
+
+def test_pyz_entry_larger_than_the_limit_is_a_limit_hit():
+    bomb = zlib.compress(bytes(8 << 20))
+    toc = marshal.dumps([(f"m{i}", (0, 13 + i * len(bomb), len(bomb))) for i in range(3)])
+    image = b.pyinstaller_image([("PYZ-00.pyz", _pyz(toc, bomb * 3), "z", False)])
+    # each entry was reported as corrupt ("decompresses to more than the expected ...") instead
+    with pytest.raises(LimitError, match="exceed the limit"):
+        pyi.extract(image, 4 << 20)

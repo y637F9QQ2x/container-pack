@@ -390,16 +390,21 @@ def _apply_metadata(path: str, entry: Entry, executable: bool = False) -> None:
 
 
 def _make_directories(root: str, directories: Sequence[Tuple[str, Optional[float]]], result: WriteResult,
-                      spellings: Dict[str, str]) -> None:
+                      spellings: Dict[str, str], progress: Optional[Progress] = None, files: int = 0) -> None:
     """Create the container's directories (empty ones included) and apply their modification times.
 
     Every distinct folder is counted once (case-insensitively, spelled like
     its first occurrence -- see :func:`outpaths.respell`).  Times are applied
     after all folders exist, deepest first, so creating a subfolder cannot
-    overwrite the time just set on its parent.
+    overwrite the time just set on its parent.  *progress* is polled every
+    256 folders (with the file count, as the files are done): a container
+    may record a million of them.
     """
     times = {}
-    for name, mtime in directories:
+    for number, (name, mtime) in enumerate(directories, 1):
+        if progress is not None and not number & 0xFF and not progress(files, files):
+            result.cancelled = True
+            break
         relative = outpaths.respell(outpaths.directory_path(name), spellings, directory=True)
         if not relative:
             continue
@@ -475,7 +480,7 @@ def write_entries(entries: Sequence[Entry], parent: str, folder: str,
         except OSError as exc:
             result.skipped.append((entry.name, f"could not write: {exc}"))
     if not result.cancelled:
-        _make_directories(root, directories, result, spellings)
+        _make_directories(root, directories, result, spellings, progress, len(good))
     result.skipped.extend((entry.name, entry.error) for entry in entries if not entry.ok)
     records = []
     for number, entry in enumerate(entries, 1):

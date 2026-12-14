@@ -44,7 +44,7 @@ from typing import Dict, List, Optional, Set, Tuple
 from . import aes
 from .decompress import inflate
 from .errors import Cancelled, LimitError, ParseError
-from .limits import DEFAULT_MAX_DECOMP, Budget, Collector, entry_cap, size_text
+from .limits import DEFAULT_MAX_DECOMP, Budget, Collector, check_cancelled, entry_cap, size_text
 from .model import Entry
 from .names import printable
 from .reader import as_bytes, rfind
@@ -126,6 +126,8 @@ def _toc(data: bytes, start: int, length: int, package: int) -> Tuple[TocEntry, 
     end = start + length
     cap = entry_cap(length, TOC_ENTRY.size)
     while pos < end:
+        if not (len(entries) + 1) & 0xFFF:
+            check_cancelled()
         if end - pos < TOC_ENTRY.size or len(entries) >= cap:
             raise ParseError("truncated TOC entry")
         entry_len, offset, stored, size, flag, code = TOC_ENTRY.unpack_from(data, pos)
@@ -139,7 +141,13 @@ def _toc(data: bytes, start: int, length: int, package: int) -> Tuple[TocEntry, 
     return tuple(entries)
 
 
-def _candidate(data: bytes, pos: int) -> Optional[Archive]:
+def _candidate(data: bytes, pos: int, tried: Set[Tuple[int, int, int]], work: List[int]) -> Optional[Archive]:
+    """The archive whose cookie is at *pos*, or ``None``.
+
+    *tried* holds the ``(toc_start, toc_len, package)`` triples that already
+    failed (many cookies may point at one TOC) and ``work[0]`` the TOC bytes
+    every candidate together may still parse.
+    """
     for layout, cookie in ((21, COOKIE_V21), (20, COOKIE_V20)):
         if pos + cookie.size > len(data):
             continue
@@ -156,9 +164,16 @@ def _candidate(data: bytes, pos: int) -> Optional[Archive]:
         toc_start = package + toc_offset
         if toc_start < package or toc_start + toc_len > pos:
             continue
+        key = (toc_start, toc_len, package)
+        if key in tried:
+            continue
+        if toc_len > work[0]:
+            raise ParseError("PyInstaller cookies reference more TOC data than the file holds")
+        work[0] -= toc_len
         try:
             entries = _toc(data, toc_start, toc_len, package)
         except ParseError:
+            tried.add(key)
             continue
         return Archive(pos, cookie.size, package, package_len, pyvers,
                        library.decode("latin-1"), entries)
@@ -169,11 +184,13 @@ def find_archive(data: bytes) -> Archive:
     """Locate the last valid cookie (searching backwards) and parse its TOC."""
     data = as_bytes(data)
     end = len(data)
+    tried: Set[Tuple[int, int, int]] = set()
+    work = [2 * len(data) + (1 << 20)]  # TOC bytes all candidates may parse together
     for _ in range(MAX_CANDIDATES):
         pos = rfind(data, MAGIC, 0, end)  # windowed: no single search over the whole file
         if pos < 0:
             break
-        archive = _candidate(data, pos)
+        archive = _candidate(data, pos, tried, work)
         if archive is not None:
             return archive
         end = pos + len(MAGIC) - 1
@@ -411,7 +428,8 @@ def _pyz_entries(sink: Collector, budget: Budget, label: str, blob: bytes, versi
                 continue
             stored = _decrypt(stored, key)
         try:
-            raw, complete = inflate(stored, budget.inflate_room, budget, name, wbits=15)
+            # one byte above the room: output past it is a limit hit (LimitError), not corrupt data
+            raw, complete = inflate(stored, budget.inflate_room + 1, budget, name, wbits=15)
         except LimitError:
             raise
         except ParseError as exc:

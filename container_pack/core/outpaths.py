@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import posixpath
 import unicodedata
-from typing import Dict, List, Sequence
+from typing import Dict, List, Sequence, Set, Tuple
 
 __all__ = ["MAX_COMPONENT", "MAX_COMPONENT_BYTES", "MAX_COMPONENTS", "sanitize_component", "split_name",
            "directory_path", "plan", "respell", "path_key"]
@@ -107,33 +107,40 @@ def plan(names: Sequence[str], directories: Sequence[str] = ()) -> List[str]:
     """
     split = [split_name(name) for name in names]
     folders = [path for path in (directory_path(name) for name in directories) if path]
-    needed = set()
-    for parts in split:
-        for depth in range(1, len(parts)):
-            needed.add(path_key("/".join(parts[:depth])))
+    # Every needed directory is a node keyed by (parent node, path_key of its component); node 0 is the
+    # extraction folder.  path_key works per component (NFC never composes across "/", casefold never makes
+    # one), so this matches keying whole paths while storing one component per directory instead of every
+    # full prefix (deep, distinct paths would otherwise cost about depth/2 times their text).
+    needed: Dict[Tuple[int, str], int] = {}
+
+    def folder_node(parts: Sequence[str]) -> int:
+        node = 0
+        for part in parts:
+            node = needed.setdefault((node, path_key(part)), len(needed) + 1)
+        return node
+
+    parents = [folder_node(parts[:-1]) for parts in split]
     for path in folders:
-        parts = path.split("/")
-        for depth in range(1, len(parts) + 1):
-            needed.add(path_key("/".join(parts[:depth])))
-    taken = set()
+        folder_node(path.split("/"))
+    taken: Set[Tuple[int, str]] = set()
     # The next ~N counter worth trying per (folder, stem, extension): taken only grows and needed is fixed,
     # so every counter below it was already found not free and stays so (N identical names cost O(N)).
-    next_free: Dict[str, int] = {}
+    next_free: Dict[Tuple[int, str], int] = {}
     result: List[str] = []
-    for parts in split:
+    for parts, parent in zip(split, parents):
         candidate = "/".join(parts)
-        key = path_key(candidate)
+        key = (parent, path_key(parts[-1]))
         if key in taken or key in needed:
             stem, ext = posixpath.splitext(parts[-1])
             if len(ext) > 16:
                 stem, ext = parts[-1], ""
-            series = path_key("/".join(parts[:-1]) + "/" + stem + "\x00" + ext)
+            series = (parent, path_key(stem + "\x00" + ext))
             counter = next_free.get(series, 1)
             while True:
                 suffix = f"~{counter}"
                 leaf = stem[:MAX_COMPONENT - len(ext) - len(suffix)] + suffix + ext
                 candidate = "/".join(parts[:-1] + [leaf])
-                key = path_key(candidate)
+                key = (parent, path_key(leaf))
                 if key not in taken and key not in needed:
                     break
                 counter += 1

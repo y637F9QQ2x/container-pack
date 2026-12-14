@@ -15,6 +15,7 @@ from __future__ import annotations
 import dataclasses
 import inspect
 import struct
+import zlib
 from dataclasses import dataclass
 from types import MappingProxyType, ModuleType
 from typing import Callable, Dict, Iterable, List, Optional, Tuple
@@ -250,7 +251,7 @@ def _extent(name: str, window: BytesLike) -> int:
         if name == "cab":
             return cab.parse(window).cabinet_size
         if name == "7z":
-            _start, offset, size = struct.unpack_from("<IQQ", window, 8)
+            _start_crc, offset, size = struct.unpack_from("<IQQ", window, 8)  # scan() checked the CRC
             return sevenzip.SIGNATURE_HEADER_SIZE + offset + size
     except Cancelled:
         raise
@@ -296,9 +297,15 @@ def scan(data: bytes, enabled: Optional[Iterable[str]] = None, limit: int = MAX_
                     raise
                 except Exception:  # pragma: no cover - detectors are total
                     accepted = False
+                if accepted and name == "7z":
+                    # the 7z signature is also a constant in every LZMA SDK build: only a signature header whose
+                    # CRC matches is an archive
+                    start_crc = struct.unpack_from("<I", window, 8)[0]
+                    accepted = zlib.crc32(window[12:sevenzip.SIGNATURE_HEADER_SIZE]) == start_crc
                 if accepted:
                     hits[base] = fmt
-                    spans.append((base, base + _extent(name, window if name != "uf2" else memoryview(data)[base:])))
+                    extent = _extent(name, window if name != "uf2" else memoryview(data)[base:])
+                    spans.append((base, base + min(extent, len(data) - base)))
             position = find(data, magic, position + 1)
     if "pyinstaller" in allowed and len(hits) < limit:
         try:

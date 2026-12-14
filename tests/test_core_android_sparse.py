@@ -148,3 +148,37 @@ def test_fuzz():
              b.sparse_image([("raw", b"y" * 128), ("crc",), ("skip", 3)], blk_sz=64)[0],
              b.sparse_image([("fill", b"\x00\x11\x22\x33", 8), ("raw", bytes(256))], blk_sz=128, chunk_hdr_extra=4)[0]]
     assert _fuzz.run(sparse, seeds) == _fuzz.ITERATIONS
+
+
+# -- zero-length chunks ---------------------------------------------------------------------------------
+
+
+def _zero_length_raw_chunks(count: int) -> bytes:
+    header = struct.pack("<IHHHHIIII", 0xED26FF3A, 1, 0, 28, 12, 4096, 1, count, 0)
+    return header + struct.pack("<HHII", 0xCAC1, 0, 0, 12) * count
+
+
+def test_zero_length_chunks_add_nothing():
+    import tracemalloc
+
+    data = _zero_length_raw_chunks(200_000)
+    tracemalloc.start()
+    try:
+        (entry,) = sparse.extract(data)
+        _current, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert entry.data == bytes(4096)
+    assert peak < 4 << 20  # one memoryview per 12-byte chunk before: about 40 MiB
+
+
+def test_chunk_loop_polls_for_cancellation():
+    from container_pack.core.limits import cancellation
+
+    def polls(count: int) -> int:
+        calls = []
+        with cancellation(lambda: calls.append(1) is not None):
+            sparse.extract(_zero_length_raw_chunks(count))
+        return len(calls)
+
+    assert polls(40_000) - polls(4) >= 9  # once per 4096 chunks

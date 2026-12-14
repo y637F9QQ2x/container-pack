@@ -531,3 +531,71 @@ def test_odd_length_names_are_rejected():
         sz.extract(_with_header(header))
     with pytest.raises(ParseError, match="holds 0 names for 1 files"):
         sz.extract(_with_header(b"\x01\x05\x01\x11\x01\x00\x00\x00"))
+
+
+# -- work bounds on hostile headers ---------------------------------------------------------------------
+
+
+def test_repeated_empty_file_properties_cost_linear_time(monkeypatch):
+    # 1,000 two-byte kEmptyFile properties for 16,000 files: each one summed the whole kEmptyStream vector
+    # (16,000 properties for 256,008 files took 14 to 83 s)
+    import builtins
+
+    summed = []
+
+    def counting_sum(values, *start):
+        values = list(values)
+        summed.append(len(values))
+        return builtins.sum(values, *start)
+
+    monkeypatch.setattr(sz, "sum", counting_sum, raising=False)
+    data = _with_header(b"\x01\x05" + b.sz_number(16_000) + b"\x0f\x00" * 1000 + b"\x00\x00")
+    try:
+        sz.extract(data)
+    except ParseError:
+        pass
+    assert builtins.sum(summed) <= 4 * 16_000  # 16,000,000 values summed before
+
+
+def test_file_properties_poll_for_cancellation():
+    from container_pack.core.limits import cancellation
+
+    def polls(properties: int) -> int:
+        calls = []
+        with cancellation(lambda: calls.append(1) is not None):
+            try:
+                sz.extract(_with_header(b"\x01\x05\x01" + b"\x0f\x00" * properties + b"\x00\x00"))
+            except ParseError:
+                pass
+        return len(calls)
+
+    assert polls(9000) - polls(5) >= 2  # once per 4096 properties
+
+
+def test_key_derivation_polls_for_cancellation():
+    from container_pack.core.errors import Cancelled
+    from container_pack.core.limits import cancellation
+
+    calls = []
+    with cancellation(lambda: calls.append(1) is not None):
+        assert sz.derive_key("pw", b"salt", 16) == sz.derive_key("pw", b"salt", 16)
+    assert len(calls) >= 16  # once per 4096 rounds
+    with cancellation(lambda: True):
+        with pytest.raises(Cancelled):
+            sz.derive_key("pw", b"", 24)
+
+
+@pytest.mark.parametrize("method", ["lzma", "lzma2"])
+def test_lzma_dictionary_is_capped_by_the_budget(monkeypatch, method):
+    caps = []
+    for name in ("lzma1_options", "lzma2_options"):
+        real = getattr(sz.decompress, name)
+        monkeypatch.setattr(sz.decompress, name,
+                            lambda props, cap, _real=real: caps.append(cap) or _real(props, cap))
+    data = b.sevenzip_image(FILES, method=method)  # one solid folder of 6,756 bytes
+    try:
+        sz.extract(data, 4096)
+    except LimitError:
+        pass
+    # liblzma allocates the dictionary up front: it was sized by the declared unpack size, not the limit
+    assert caps and max(caps) <= 4097

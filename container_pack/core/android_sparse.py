@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from typing import List, Tuple, Union
 
 from .errors import ParseError
-from .limits import DEFAULT_MAX_DECOMP, Budget, Collector, size_text
+from .limits import DEFAULT_MAX_DECOMP, Budget, Collector, check_cancelled, size_text
 from .model import Entry
 from .reader import as_bytes
 
@@ -101,6 +101,8 @@ def extract(data: bytes, max_decomp: int = DEFAULT_MAX_DECOMP) -> List[Entry]:
     crc_index = 0  # parts already folded into ``crc``
     pos = header.file_hdr_sz
     for index in range(header.total_chunks):
+        if not (index + 1) & 0xFFF:
+            check_cancelled()
         if pos + header.chunk_hdr_sz > len(data):
             notes.append(f"truncated after {index} of {header.total_chunks} chunks")
             break
@@ -130,14 +132,17 @@ def extract(data: bytes, max_decomp: int = DEFAULT_MAX_DECOMP) -> List[Entry]:
             if payload != length:
                 notes.append(f"chunk {index}: RAW chunk holds {payload} bytes, expected {length}")
                 break
-            parts.append(view[body:body + length])
+            if length:  # a zero-length chunk adds nothing (and must not cost a part each)
+                parts.append(view[body:body + length])
         elif chunk_type == CHUNK_FILL:
             if payload < 4:
                 notes.append(f"chunk {index}: FILL chunk without a pattern")
                 break
-            parts.append(data[body:body + 4] * (length // 4))
+            if length:
+                parts.append(data[body:body + 4] * (length // 4))
         elif chunk_type == CHUNK_DONT_CARE:
-            parts.append(bytes(length))
+            if length:
+                parts.append(bytes(length))
         else:
             notes.append(f"chunk {index}: unknown chunk type {chunk_type:#06x}")
             break

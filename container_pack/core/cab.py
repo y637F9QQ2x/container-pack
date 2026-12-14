@@ -18,6 +18,7 @@ spanning set are reported as errors.
 
 from __future__ import annotations
 
+import bisect
 import dataclasses
 import datetime
 import struct
@@ -326,11 +327,13 @@ def extract(data: bytes, max_decomp: int = DEFAULT_MAX_DECOMP) -> List[Entry]:
                       "; ".join(notes), declared_size=item.size, mtime=mtime)
             continue
         offset = None
-        if folder.method == COMP_NONE:
-            for block in blocks:
-                if block.start <= item.folder_offset and end <= block.start + block.unpacked:
+        if folder.method == COMP_NONE and blocks:
+            # block starts are cumulative: only the last block starting at or before the file can hold it
+            index = bisect.bisect_right(blocks, item.folder_offset, key=lambda block: block.start) - 1
+            if index >= 0:
+                block = blocks[index]
+                if end <= block.start + block.unpacked:
                     offset = block.body + item.folder_offset - block.start
-                    break
         sink.add(item.name, stream[item.folder_offset:end], offset, "; ".join(notes + meta_notes), mtime=mtime,
                  mode=mode)
     return sink.entries
