@@ -3,6 +3,7 @@ from __future__ import annotations
 import marshal
 import struct
 import time
+import tracemalloc
 import zlib
 
 import pytest
@@ -10,6 +11,7 @@ import pytest
 import _fuzz
 import builders as b
 from container_pack.core import pyinstaller as pyi
+from container_pack.core import registry
 from container_pack.core.errors import LimitError, ParseError
 
 # A package laid out exactly as PyInstaller's CArchiveWriter writes it: entry
@@ -220,3 +222,230 @@ def test_invalid_utf8_names_are_replaced_not_smuggled_as_surrogates():
                                            + b"(\x03\x00\x00\x00i\x00\x00\x00\x00i\x00\x00\x00\x00i\x00\x00\x00\x00")
     assert toc[0].name == "a\ufffd"
     "".join(entry.name for entry in toc).encode("utf-8")  # encodable strictly
+
+
+# -- restricted marshal reader: shared references ------------------------------------------------------------
+
+
+def _u32(value: int) -> bytes:
+    return struct.pack("<I", value)
+
+
+def _pyz(toc: bytes, body: bytes = b"", encrypted: bool = False) -> bytes:
+    """A PYZ archive: header, *body* (the entries' data) and the marshalled table of contents *toc*."""
+    flag = b"\x01" if encrypted else b"\x00"
+    return b"PYZ\x00" + b"\x42\x0d\x0d\x0a" + struct.pack("!i", 13 + len(body)) + flag + body + toc
+
+
+def _ints(*values: int) -> bytes:
+    return b"".join(b"i" + _u32(value) for value in values)
+
+
+def _shared_tuples(levels: int, fan_out: int) -> bytes:
+    """Flagged tuples t0 = () and t_k = (r(t_k-1),) * fan_out: a chain (1) or a DAG doubling per level (2)."""
+    out = bytearray(b"\xa9\x00")  # ')' | FLAG_REF, no items: reference slot 0
+    for k in range(1, levels + 1):
+        out += b"\xa9" + bytes([fan_out]) + (b"r" + _u32(k - 1)) * fan_out  # reference slot k
+    return bytes(out)
+
+
+def _dict_toc_keyed_by(levels: int, fan_out: int) -> bytes:
+    """``{'a': [t0..tN], r(tN): None}``: hashing the key walks the whole shared structure."""
+    return b"{z\x01a[" + _u32(levels + 1) + _shared_tuples(levels, fan_out) + b"r" + _u32(levels) + b"N0"
+
+
+def _list_toc_named_by(levels: int, fan_out: int) -> bytes:
+    """``[t0..tN, (r(tN), (0, 13, 0))]``: str() of the entry name walks the whole shared structure."""
+    entry = b")\x02r" + _u32(levels) + b")\x03" + _ints(0, 13, 0)
+    return b"[" + _u32(levels + 2) + _shared_tuples(levels, fan_out) + entry
+
+
+@pytest.mark.parametrize("toc", [
+    _dict_toc_keyed_by(200_000, 1),  # a 200,000-deep chain: tuple hashing overflowed the C stack
+    _dict_toc_keyed_by(64, 2),  # a DAG of 2**64 paths: hours of hashing that holds the GIL
+    _list_toc_named_by(64, 2),  # the same DAG as an entry name: str() built gigabytes
+], ids=["chain-key", "dag-key", "dag-name"])
+def test_shared_container_back_references_are_refused(toc):
+    pyz = _pyz(toc)
+    image = b.pyinstaller_image([("PYZ-00.pyz", pyz, "z", True)])
+    started = time.process_time()
+    with pytest.raises(ParseError, match="back-reference to a container"):
+        pyi.read_pyz(pyz)
+    entries = pyi.extract(image)
+    assert time.process_time() - started < 5
+    failure = entries[-1]
+    assert failure.name == "PYZ-00.pyz_extracted/" and failure.error.startswith("PYZ archive not unpacked")
+    assert "back-reference to a container" in failure.error
+
+
+def test_string_back_references_are_charged():
+    name = b"\xf5" + _u32(1 << 20) + b"n" * (1 << 20)  # 'u' | FLAG_REF: a 1 MiB name in reference slot 0
+    numbers = b")\x03" + _ints(0, 13, 0)
+    toc = b"[" + _u32(200) + b")\x02" + name + numbers + (b")\x02r" + _u32(0) + numbers) * 199
+    pyz = _pyz(toc)
+    with pytest.raises(ParseError, match="repeat more data than the PYZ table of contents holds"):
+        pyi.read_pyz(pyz)
+    image = b.pyinstaller_image([("PYZ-00.pyz", pyz, "z", True)])
+    tracemalloc.start()
+    try:
+        entries = pyi.extract(image)
+        _current, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert peak < 16 << 20  # 200 entries named by one shared 1 MiB string made 200 MiB of entry names
+    assert "repeat more data" in entries[-1].error and entries[-1].name == "PYZ-00.pyz_extracted/"
+    once = b"[" + _u32(2) + b")\x02" + name + numbers + b")\x02z\x01b" + numbers  # one name, used once: fine
+    assert [entry.name for entry in pyi.read_pyz(_pyz(once))[2]] == ["n" * (1 << 20), "b"]
+
+
+@pytest.mark.parametrize("toc", [[((1, 2), (0, 13, 0))], [(7, (0, 13, 0))], {7: (0, 13, 0)}, [(None, (0, 13, 0))]])
+def test_entry_names_must_be_strings(toc):
+    with pytest.raises(ParseError, match="name is not a string"):
+        pyi.read_pyz(_pyz(marshal.dumps(toc)))
+
+
+def _legitimate_toc():
+    toc = {f"pkg.mod{index:03d}": (index % 4, 13 + 7 * index, index % 9) for index in range(300)}
+    toc["pkg"] = (pyi.PYZ_PACKAGE, 13, 0)
+    toc[b"bytes_name"] = (pyi.PYZ_MODULE, 13, 0)  # PyInstaller < 4 wrote byte-string names
+    return toc
+
+
+@pytest.mark.parametrize("version", range(2, marshal.version + 1))
+def test_real_marshal_tocs_still_parse(version):
+    toc = _legitimate_toc()
+    expected = [(name.decode() if isinstance(name, bytes) else name, *numbers) for name, numbers in toc.items()]
+    shapes = (
+        toc,  # dict TOC (PyInstaller 6): small ints are flagged and back-referenced
+        [(name, numbers) for name, numbers in toc.items()],  # list TOC (PyInstaller < 6)
+        list(toc.items()),  # every value tuple is flagged: marshal flags each object referenced twice
+    )
+    for shape in shapes:
+        raw = marshal.dumps(shape, version)
+        if version >= 3:
+            assert any(byte & 0x80 for byte in raw) and b"r" in raw  # FLAG_REF and back-references are present
+        _magic, _encrypted, entries = pyi.read_pyz(_pyz(raw))
+        assert [(e.name, e.typecode, e.offset, e.length) for e in entries] == expected
+
+
+def test_fuzz_a_table_of_contents_with_references():
+    blobs = [zlib.compress(b"\xe3" + bytes([index]) * 40) for index in range(6)]
+    toc = {}
+    position = 13
+    for index, blob in enumerate(blobs):
+        toc[f"m{index}"] = (index % 3, position, len(blob))
+        position += len(blob)
+    raw = marshal.dumps(list(toc.items()))
+    assert any(byte & 0x80 for byte in raw) and b"r" in raw
+    pyz = _pyz(raw, b"".join(blobs))
+    image = b.pyinstaller_image([("PYZ-00.pyz", pyz, "z", False)])
+    names = {e.name for e in pyi.extract(image) if e.ok}
+    assert {"PYZ-00.pyz_extracted/m0.pyc", "PYZ-00.pyz_extracted/m1/__init__.pyc"} <= names
+    start = image.index(pyz) + len(pyz) - len(raw)
+    assert _fuzz.run(pyi, [image], focus=(start, start + len(raw))) == _fuzz.ITERATIONS
+
+
+# -- entries that overlap in the package or in a PYZ archive -----------------------------------------------
+
+
+def _overlapping_package(count: int, region: bytes, flag: int = 0, size: int = None) -> bytes:
+    """*count* 18-byte TOC records (no names) that all name the one *region* of the package."""
+    size = len(region) if size is None else size
+    toc = struct.pack("!IIIIBc", 18, 0, len(region), size, flag, b"x") * count
+    package = region + toc
+    cookie = struct.pack("!8sIIii64s", pyi.MAGIC, len(package) + 88, len(region), len(toc), 311, b"python311.dll")
+    return b"MZ" + bytes(126) + package + cookie
+
+
+def test_overlapping_stored_entries_do_not_amplify_memory():
+    region = bytes(range(256)) * 4096  # 1 MiB
+    data = _overlapping_package(300, region)
+    tracemalloc.start()
+    try:
+        entries = pyi.extract(data, max_decomp=64 << 20)
+        _current, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert peak < 8 << 20  # every record copied the region before anything was charged: 300 MiB
+    assert len(entries) == 300 and [e.data for e in entries if e.ok] == [region]
+    errors = [e.error for e in entries if not e.ok]
+    assert len(errors) == 299 and all("overlaps other entries" in error for error in errors)
+    analysis = registry.analyze(data, registry.get("pyinstaller"), max_decomp=64 << 20, tolerant=True)
+    assert analysis.problem == "" and len(analysis.entries) == 300
+
+
+def test_overlapping_compressed_entries_are_inflated_once():
+    region = b"\x78\x01" + b"\x00\x00\x00\xff\xff" * (200 << 10)  # 1 MiB of empty, never-final stored blocks
+    data = _overlapping_package(2000, region, flag=1, size=100)
+    started = time.process_time()
+    entries = pyi.extract(data)
+    assert time.process_time() - started < 30  # each record inflated the whole region again
+    assert "decompressed to 0 of 100 bytes" in entries[0].error
+    assert len(entries) == 2000 and all("overlaps other entries" in e.error for e in entries[1:])
+
+
+def test_stored_entries_are_checked_against_the_limit_before_copying():
+    data = b.pyinstaller_image([(f"part{index}", bytes([index]) * (1 << 20), "x", False) for index in range(3)])
+    tracemalloc.start()
+    try:
+        with pytest.raises(LimitError):
+            pyi.extract(data, max_decomp=2 << 20)
+        _current, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert peak < (5 << 20) // 2  # the third 1 MiB copy is no longer made before the limit is checked
+    assert [len(e.data) for e in pyi.extract(data, max_decomp=3 << 20)] == [1 << 20] * 3
+
+
+def _repeated_pyz_toc(count: int, length: int) -> bytes:
+    """*count* entries ``(name, (0, 13, length))``; every entry after the first back-references the two ints."""
+    first = b")\x02z\x05m0000)\x03" + _ints(0) + b"\xe9" + _u32(13) + b"\xe9" + _u32(length)  # 'i' | FLAG_REF
+    rest = b"".join(b")\x02z\x05" + f"m{index:04d}".encode() + b")\x03" + _ints(0) + b"r" + _u32(0) + b"r" + _u32(1)
+                    for index in range(1, count))
+    return b"[" + _u32(count) + first + rest
+
+
+def test_overlapping_pyz_entries_are_processed_once():
+    region = b"\x78\x01" + b"\x00\x00\x00\xff\xff" * (100 << 10)  # 512 KiB of zlib data that never completes
+    pyz = _pyz(_repeated_pyz_toc(2000, len(region)), region)
+    started = time.process_time()
+    entries = [e for e in pyi.extract(b.pyinstaller_image([("PYZ-00.pyz", pyz, "z", False)]))
+               if e.name.startswith("PYZ-00.pyz_extracted/")]
+    assert time.process_time() - started < 30  # each entry inflated the whole region again
+    assert len(entries) == 2000 and entries[0].error == "truncated zlib data"
+    assert all("overlaps other entries" in e.error for e in entries[1:])
+
+
+def test_overlapping_encrypted_pyz_entries_are_decrypted_once(monkeypatch):
+    import random
+
+    from container_pack.core import aes
+
+    keys = [b"0000000WrongKey!", b"00000MySecretKey"]
+    module = zlib.compress(b"\xe3" + random.Random(7).randbytes(48 << 10))
+    counter = bytes(range(16))
+    region = counter + aes.ctr_xcrypt(keys[1], counter, module)  # what PyInstaller --key writes
+    pyz = _pyz(_repeated_pyz_toc(300, len(region)), region, encrypted=True)
+    key_module = b"\xe3" + b"".join(b"\x5a\x10" + key for key in keys)
+    data = b.pyinstaller_image([("PYZ-00.pyz", pyz, "z", False), (pyi.CRYPTO_KEY_MODULE, key_module, "m", False)])
+    lengths = []
+    real = aes.ctr_xcrypt
+
+    def recording(key, counter, blob):
+        lengths.append(len(blob))
+        return real(key, counter, blob)
+
+    monkeypatch.setattr(aes, "ctr_xcrypt", recording)
+    entries = [e for e in pyi.extract(data) if e.name.startswith("PYZ-00.pyz_extracted/")]
+    assert entries[0].ok and entries[0].note == "encrypted with --key; decrypted"
+    assert len(entries) == 300 and all("overlaps other entries" in e.error for e in entries[1:])
+    # every entry was decrypted in full with the working key: 300 x 48 KiB of pure-Python AES
+    assert sum(lengths) <= len(pyz) + pyi.MAX_KEY_SEARCHES * len(keys) * pyi.KEY_TEST_BYTES
+
+
+def test_fuzz_overlapping_entries():
+    module = zlib.compress(b"\xe3abc" * 10)
+    pyz = _pyz(_repeated_pyz_toc(20, len(module)), module)
+    seeds = [_overlapping_package(40, b"r" * 300), _overlapping_package(40, zlib.compress(b"z" * 900), 1, 900),
+             b.pyinstaller_image([("PYZ-00.pyz", pyz, "z", False), ("tail", b"t" * 40, "x", True)])]
+    assert _fuzz.run(pyi, seeds) == _fuzz.ITERATIONS

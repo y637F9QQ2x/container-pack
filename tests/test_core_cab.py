@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import random
 import struct
+import time
+import tracemalloc
 import zlib
 
 import pytest
@@ -10,7 +12,8 @@ import _fuzz
 import _vectors as v
 import builders as b
 from container_pack.core import cab
-from container_pack.core.errors import LimitError, ParseError
+from container_pack.core.errors import Cancelled, LimitError, ParseError
+from container_pack.core.limits import cancellation
 
 # makecab.exe /D CompressionType=MSZIP hello.txt (Windows 11): one folder, one
 # MSZIP data block whose CFDATA checksum makecab computed as 0xB221E304.
@@ -310,5 +313,84 @@ def test_fuzz():
         HELLO_CAB,
         b.cab_image([(1, [("a", b"a" * 3000), ("b", bytes(range(256)))]), (0, [("c", b"c" * 10)])]),
         b.cab_image([(0, [("x", b"x")])], reserve=(8, 4, 4), next_cab=("n", "d")),
+    ]
+    assert _fuzz.run(cab, seeds) == _fuzz.ITERATIONS
+
+
+# -- folders that share data blocks ----------------------------------------------------------------------
+
+
+def _shared_chain_cabinet(folders: int, method: int, blocks) -> bytes:
+    """*folders* CFFOLDER records that all point at one chain of ``(payload, cbUncomp)`` CFDATA blocks
+    (checksums 0), and one 0-byte file per folder at the end of the folder's data."""
+    end = sum(unpacked for _payload, unpacked in blocks)
+    files = b"".join(struct.pack("<IIHHHH", 0, end, index, 0x5B21, 0x6000, 0x20) + f"f{index:05d}".encode() + b"\x00"
+                     for index in range(folders))
+    files_offset = 36 + 8 * folders
+    data_offset = files_offset + len(files)
+    chain = b"".join(struct.pack("<IHH", 0, len(payload), unpacked) + payload for payload, unpacked in blocks)
+    header = struct.pack("<4sIIIIIBBHHHHH", b"MSCF", 0, data_offset + len(chain), 0, files_offset, 0, 3, 1, folders,
+                         folders, 0, 0x1234, 0)
+    return header + struct.pack("<IHH", data_offset, len(blocks), method) * folders + files + chain
+
+
+def _mszip_padded_block() -> bytes:
+    """An MSZIP block of 65,535 bytes that inflates to one byte (zlib ignores the junk after the stream)."""
+    compressor = zlib.compressobj(9, zlib.DEFLATED, -15)
+    block = b"CK" + compressor.compress(b"m") + compressor.flush()
+    return block + b"\xa5" * (65535 - len(block))
+
+
+@pytest.mark.parametrize("method, blocks", [
+    (cab.COMP_NONE, [(bytes(range(256)) * 128, 32768)] * 8),  # 256 KiB stored
+    (cab.COMP_MSZIP, [(_mszip_padded_block(), 1)] * 4),  # 256 KiB of payload that inflates to 4 bytes
+], ids=["stored", "mszip"])
+def test_folders_sharing_data_blocks_are_rejected(method, blocks):
+    data = _shared_chain_cabinet(200, method, blocks)
+    tracemalloc.start()
+    try:
+        entries = cab.extract(data)
+        _current, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert peak < 4 << 20  # every folder kept its stream and its payload copies: 50 to 100 MiB
+    assert len(entries) == 200 and entries[0].ok and entries[0].data == b""
+    assert all("overlaps the data of another folder" in e.error for e in entries[1:])
+
+
+def test_stored_folder_counts_against_the_limit():
+    data = _shared_chain_cabinet(1, cab.COMP_NONE, [(bytes(32768), 32768)] * 32)  # 1 MiB, a 0-byte file at its end
+    with pytest.raises(LimitError, match="stored data block"):
+        cab.extract(data, max_decomp=512 << 10)
+    (entry,) = cab.extract(data, max_decomp=2 << 20)
+    assert entry.ok and entry.data == b""
+
+
+def test_shared_tiny_block_walk_is_bounded():
+    data = _shared_chain_cabinet(2000, cab.COMP_NONE, [(b"", 1)] * 20_000)  # 20,000 empty 8-byte blocks
+    started = time.process_time()
+    entries = cab.extract(data)
+    assert time.process_time() - started < 30  # every folder walked the whole chain again: minutes
+    assert len(entries) == 2000 and "produced 0 bytes, header says 1" in entries[0].error
+    assert all("overlaps the data of another folder" in e.error for e in entries[1:])
+
+
+def test_stored_blocks_poll_cancellation():
+    data = _shared_chain_cabinet(1, cab.COMP_NONE, [(bytes(512), 512)] * 64)
+    calls = []
+    with cancellation(lambda: calls.append(1) is not None):
+        assert cab.extract(data)[0].ok
+    assert len(calls) >= 64  # once per entry before: a large stored folder could not be cancelled
+    calls.clear()
+    with cancellation(lambda: calls.append(1) or len(calls) >= 3):
+        with pytest.raises(Cancelled):
+            cab.extract(data)
+
+
+def test_fuzz_folders_sharing_data_blocks():
+    seeds = [
+        _shared_chain_cabinet(6, cab.COMP_NONE, [(b"s" * 300, 300)] * 3),
+        _shared_chain_cabinet(6, cab.COMP_MSZIP, [(b"CK" + zlib.compress(b"q" * 50)[2:-4], 50)] * 2),
+        b.cab_image([(0, [("a", b"a" * 40000), ("b", b"b")]), (0, [("c", b"c" * 100)]), (1, [("d", b"d" * 70)])]),
     ]
     assert _fuzz.run(cab, seeds) == _fuzz.ITERATIONS

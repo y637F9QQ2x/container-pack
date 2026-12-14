@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import marshal
+import random
 import struct
+import tracemalloc
 import zlib
 
 import pytest
@@ -14,7 +16,7 @@ import _vectors as v
 import builders as b
 from container_pack.core import android_boot as boot
 from container_pack.core import android_vendor_boot as vendor
-from container_pack.core import asar, cfb, pyinstaller as pyi, uf2
+from container_pack.core import asar, cfb, pyinstaller as pyi, registry, report, uf2
 from container_pack.core.errors import ParseError
 
 # -- Android boot images -------------------------------------------------------------------
@@ -392,3 +394,105 @@ def test_orphaned_streams_are_listed():
 
 def test_fuzz_cfb_props():
     assert _fuzz.run(cfb, [v.load("cfb_props.doc")], iterations=600) == 600
+
+
+# -- OLE2 / CFB: hostile property sets -------------------------------------------------------------
+
+
+_PROPERTY_SET_HEADER = struct.pack("<HHI16sI16sI", 0xFFFE, 0, 0x0002000A, bytes(16), 1, bytes(16), 48)
+
+
+def _shared_value_property_set(kind: int, count: int = 8192, size: int = 128 << 10, codepage: int = None) -> bytes:
+    """A *size*-byte property set whose *count* entries all point at one string of declared length 0xFFFFFFFF."""
+    section_size = size - len(_PROPERTY_SET_HEADER)
+    first = 8 + 8 * count
+    prefix = b""
+    table = b""
+    if codepage is not None:  # entry 1 sets the code page (VT_I2)
+        prefix = struct.pack("<HHh", 2, 0, codepage - 0x10000 if codepage > 0x7FFF else codepage) + bytes(2)
+        table = struct.pack("<II", 1, first)
+        count -= 1
+    string_at = first + len(prefix)
+    table += struct.pack("<II", 2, string_at) * count  # property 2: Title
+    room = section_size - string_at - 8
+    body = "A".encode("utf-16-le") * (room // 2) if kind == 0x1F else b"A" * room
+    value = struct.pack("<HHI", kind, 0, 0xFFFFFFFF) + body
+    section = struct.pack("<II", section_size, len(table) // 8) + table + prefix + value
+    assert len(_PROPERTY_SET_HEADER + section) == size
+    return _PROPERTY_SET_HEADER + section
+
+
+@pytest.mark.parametrize("kind, codepage", [(0x1E, None), (0x1F, None), (0x1E, 1200)],
+                         ids=["lpstr", "lpwstr", "lpstr-utf16"])
+def test_property_entries_sharing_one_long_string_are_bounded(kind, codepage):
+    image = b.cfb_image({cfb.SUMMARY: _shared_value_property_set(kind, codepage=codepage)})
+    tracemalloc.start()
+    try:
+        rows = cfb.info(image)
+        _current, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert peak < 16 << 20  # 8192 entries each decoded 64 KiB of the same value: 513 MiB
+    titles = [value for key, value in rows if key == "Title"]
+    assert 0 < len(titles) <= cfb.MAX_PROPERTIES
+    assert all(0 < len(title) <= cfb.MAX_PROPERTY_TEXT for title in titles)
+
+
+def test_property_set_decodes_a_bounded_number_of_properties():
+    count = 100_000
+    table = struct.pack("<II", 19, 8 + 8 * count) * count  # every entry names one VT_I4 value
+    section = struct.pack("<II", 8 + 8 * count + 8, count) + table + struct.pack("<HHi", 3, 0, 42)
+    values = cfb.property_set(_PROPERTY_SET_HEADER + section)
+    assert values == [(19, 42)] * cfb.MAX_PROPERTIES
+    long_value = _property_set([(2, 0x1E, "x" * 5000), (3, 0x1F, "y" * 5000)])
+    decoded = dict(cfb.property_set(long_value))
+    assert decoded[2] == "x" * cfb.MAX_PROPERTY_TEXT and decoded[3] == "y" * cfb.MAX_PROPERTY_TEXT
+
+
+def test_duplicated_summary_entries_are_decoded_once():
+    fillers = {f"\x05Summary{index:011d}": b"" for index in range(49)}
+    data = bytearray(b.cfb_image({cfb.SUMMARY: _property_set([(2, 0x1E, "Only once")]), **fillers}))
+    parsed = cfb.CompoundFile(bytes(data))
+    summary = next(e for e in parsed.entries if e.name == cfb.SUMMARY)
+    name = cfb.SUMMARY.encode("utf-16-le") + b"\x00\x00"
+    for entry in parsed.entries:
+        if entry.name in fillers:  # another top-level SummaryInformation entry, sharing the same stream
+            position = 512 * (parsed.first_dir + 1) + 128 * entry.index
+            data[position:position + 64] = name.ljust(64, b"\x00")
+            struct.pack_into("<H", data, position + 64, len(name))
+            struct.pack_into("<IQ", data, position + 116, summary.start, summary.size)
+    reparsed = cfb.CompoundFile(bytes(data))
+    assert sum(1 for e in reparsed.entries if e.name == cfb.SUMMARY) == 50
+    rows = cfb.info(bytes(data))
+    assert [value for key, value in rows if key == "Title"] == ["Only once"]
+
+
+def test_report_caps_the_property_rows():
+    rows = tuple(("Title", f"value{index}") for index in range(5000))
+    analysis = registry.Analysis(registry.get("cfb"), (), rows)
+    markdown, plaintext = report.render("x.doc", analysis, max_rows=2000)
+    assert "| Title | value1999 |" in markdown and "value2000" not in markdown
+    assert "Title: value1999" in plaintext and "value2000" not in plaintext
+    assert "... 3000 more properties not shown." in markdown and "... 3000 more properties not shown." in plaintext
+    short = registry.Analysis(registry.get("cfb"), (), rows[:3])
+    assert "more properties" not in report.render("x.doc", short, max_rows=3)[0]
+
+
+def test_fuzz_property_sets():
+    seeds = [
+        _property_set([(2, 0x1E, "Caf" + chr(0xE9)), (3, 0x1F, "Sub" + chr(0xE9) + "ct"), (12, 0x40, 1 << 60),
+                       (19, 0x03, 4), (99, 0x0B, True)]),
+        _property_set([(2, 0x1E, "x" * 300)], codepage=1200),
+        _property_set([(4, 0x1E, "y")], codepage=65001),
+        _shared_value_property_set(0x1E, count=40, size=1024),
+        _shared_value_property_set(0x1F, count=40, size=1024, codepage=1252),
+    ]
+    rng = random.Random(30)
+    for _ in range(_fuzz.ITERATIONS):
+        data = _fuzz.mutate(rng.choice(seeds), rng)
+        try:
+            values = cfb.property_set(data)
+        except ParseError:
+            continue
+        assert len(values) <= cfb.MAX_PROPERTIES
+        assert all(len(value) <= cfb.MAX_PROPERTY_TEXT for _pid, value in values if isinstance(value, str))

@@ -18,6 +18,7 @@ spanning set are reported as errors.
 
 from __future__ import annotations
 
+import dataclasses
 import datetime
 import struct
 from dataclasses import dataclass
@@ -27,7 +28,7 @@ from typing import Dict, List, Optional, Tuple
 from . import lzx
 from .decompress import inflate
 from .errors import LimitError, ParseError
-from .limits import DEFAULT_MAX_DECOMP, Budget, Collector, entry_cap
+from .limits import DEFAULT_MAX_DECOMP, Budget, Collector, check_cancelled, entry_cap
 from .model import Entry
 from .names import normalize
 from .reader import ByteReader, as_bytes
@@ -175,13 +176,19 @@ def parse(data: bytes) -> Cabinet:
                    tuple(folders), tuple(files), prev_cabinet, next_cabinet)
 
 
-def _read_blocks(data: bytes, cab: Cabinet, folder: Folder, needed: Optional[int]) -> Tuple[List[_Block], List[str]]:
-    """The folder's CFDATA blocks (all of them, or until *needed* uncompressed bytes are covered)."""
+def _read_blocks(data: bytes, cab: Cabinet, folder: Folder, needed: Optional[int],
+                 walked: Optional[List[int]] = None) -> Tuple[List[_Block], List[str]]:
+    """The folder's CFDATA blocks (all of them, or until *needed* uncompressed bytes are covered).
+
+    *walked* (``[bytes]``) counts the CFDATA bytes read across the folders of one cabinet: the folders of a
+    real cabinet never share data blocks, so more than the cabinet holds means folders overlap.
+    """
     notes: List[str] = []
     blocks: List[_Block] = []
     pos = folder.data_offset
     produced = 0
     for number in range(folder.num_blocks):
+        check_cancelled()
         if needed is not None and produced >= needed:
             break
         if pos < 0 or pos + 8 + cab.data_reserve > len(data):
@@ -193,6 +200,10 @@ def _read_blocks(data: bytes, cab: Cabinet, folder: Folder, needed: Optional[int
         if packed > len(data) - body:
             notes.append(f"data block {number} is truncated")
             break
+        if walked is not None:
+            walked[0] += body + packed - header
+            if walked[0] > len(data):
+                raise ParseError(f"data block {number} overlaps the data of another folder")
         block = data[body:body + packed]
         pos = body + packed
         if stored_sum and checksum(data[header + 4:header + 8], checksum(block)) != stored_sum:
@@ -205,18 +216,21 @@ def _read_blocks(data: bytes, cab: Cabinet, folder: Folder, needed: Optional[int
     return blocks, notes
 
 
-def _folder_stream(data: bytes, cab: Cabinet, folder: Folder, needed: int,
-                   budget: Budget) -> Tuple[bytes, List[str], List[_Block]]:
-    """Decode a folder until *needed* bytes are available (LZX: the whole folder)."""
+def _folder_stream(data: bytes, cab: Cabinet, folder: Folder, needed: int, budget: Budget,
+                   walked: Optional[List[int]] = None) -> Tuple[bytes, List[str], List[_Block]]:
+    """Decode a folder until *needed* bytes are available (LZX: the whole folder).
+
+    Stored blocks count against the budget like decompressed ones: the folder stream is a copy.
+    """
     method = folder.method
     window = (folder.compression >> 8) & 0x1F
     if method == COMP_LZX:
-        blocks, notes = _read_blocks(data, cab, folder, None)
+        blocks, notes = _read_blocks(data, cab, folder, None, walked)
         total = sum(block.unpacked for block in blocks)
         budget.charge_inflate(total, "LZX folder")
         stream = lzx.decompress(b"".join(block.payload for block in blocks), window, total)
         return stream, notes, blocks
-    blocks, notes = _read_blocks(data, cab, folder, needed)
+    blocks, notes = _read_blocks(data, cab, folder, needed, walked)
     out = bytearray()
     for block in blocks:
         if method == COMP_NONE:
@@ -229,6 +243,8 @@ def _folder_stream(data: bytes, cab: Cabinet, folder: Folder, needed: int,
                                        wbits=-15, zdict=history or None)
         if len(chunk) != block.unpacked:
             raise ParseError(f"data block {block.number} produced {len(chunk)} bytes, header says {block.unpacked}")
+        if method == COMP_NONE:
+            budget.charge_inflate(len(chunk), f"stored data block {block.number}")
         out += chunk
     return bytes(out), notes, blocks
 
@@ -273,6 +289,7 @@ def extract(data: bytes, max_decomp: int = DEFAULT_MAX_DECOMP) -> List[Entry]:
         if item.folder < len(cab.folders):
             needed[item.folder] = max(needed.get(item.folder, 0), item.folder_offset + item.size)
     streams: Dict[int, Tuple[Optional[bytes], List[str], str, List[_Block]]] = {}
+    walked = [0]  # CFDATA bytes read across all folders (see _read_blocks)
     for item in cab.files:
         meta_notes, mtime, mode = _file_metadata(item)
         if item.folder in (IFOLD_CONTINUED_FROM_PREV, IFOLD_CONTINUED_TO_NEXT, IFOLD_CONTINUED_PREV_AND_NEXT):
@@ -290,8 +307,11 @@ def extract(data: bytes, max_decomp: int = DEFAULT_MAX_DECOMP) -> List[Entry]:
                 streams[item.folder] = (None, [], f"type {folder.method} compression is not supported", [])
             else:
                 try:
-                    stream, notes, blocks = _folder_stream(data, cab, folder, needed[item.folder], budget)
-                    streams[item.folder] = (stream, notes, "", blocks)
+                    stream, notes, blocks = _folder_stream(data, cab, folder, needed[item.folder], budget, walked)
+                    # only the positions of stored blocks are used later: keep no payload copies
+                    kept = [dataclasses.replace(block, payload=b"") for block in blocks] \
+                        if folder.method == COMP_NONE else []
+                    streams[item.folder] = (stream, notes, "", kept)
                 except LimitError:
                     raise
                 except ParseError as exc:

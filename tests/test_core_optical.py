@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import struct
+import tracemalloc
 
 import pytest
 
@@ -484,3 +485,113 @@ def test_udf_metadata_lookup_matches_a_linear_search():
                     reader.physical(1, block)
                 continue
             assert reader.physical(1, block) == expected
+
+
+# -- UDF: the virtual allocation table ------------------------------------------------------------------------
+
+
+def _udf_vat_image():
+    """The UDF 2.50 vector with a virtual partition, the offsets of its logical volume descriptors and the
+    offset of its VAT file entry (the last recorded file entry, file type 248)."""
+    data = bytearray(v.load("udf_empty_2.50.img"))
+    lvds, vat = [], None
+    for sector in range(len(data) // 2048):
+        raw = bytes(data[sector * 2048:sector * 2048 + 32])
+        tag = struct.unpack_from("<H", raw)[0]
+        if not tag or not udf._tag_ok(raw[:16]):
+            continue
+        if tag == udf.TAG_LVD:
+            lvds.append(sector * 2048)
+        elif tag in (udf.TAG_FE, udf.TAG_EFE) and raw[27] == 248:
+            vat = sector * 2048
+    assert lvds and vat is not None and struct.unpack_from("<H", data, vat)[0] == udf.TAG_EFE
+    return data, lvds, vat
+
+
+def test_udf_vat_larger_than_the_image_fails_cleanly():
+    data, _lvds, vat = _udf_vat_image()
+    flags = struct.unpack_from("<H", data, vat + 34)[0]
+    struct.pack_into("<H", data, vat + 34, flags & ~7)  # short allocation descriptors...
+    struct.pack_into("<Q", data, vat + 56, 64 << 20)  # ...for 64 MiB of information...
+    struct.pack_into("<I", data, vat + 212, 0)  # ...but none recorded: all of it would read as zeros
+    data = bytes(data)
+    with pytest.raises(ParseError, match="virtual allocation table is larger than the image"):
+        udf.parse(data)
+    tracemalloc.start()
+    try:
+        for function in (iso.extract, iso.info):
+            with pytest.raises(ParseError, match="larger than the image"):
+                function(data)
+        _current, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert peak < 16 << 20  # 64 MiB of zeros, then a tuple of 16 M entries (128 MiB), per call
+
+
+def test_udf_vat_is_read_once_for_duplicated_virtual_maps(monkeypatch):
+    data, lvds, _vat = _udf_vat_image()
+    for lvd in lvds:  # one physical map, then 40 copies of the (40-byte) virtual map: the most a sector holds
+        physical, virtual = bytes(data[lvd + 440:lvd + 446]), bytearray(data[lvd + 446:lvd + 486])
+        assert virtual[0] == 2 and virtual[5:27] == b"*UDF Virtual Partition"
+        virtual[1] = 40
+        table = physical + bytes(virtual) * 40
+        data[lvd + 440:lvd + 440 + len(table)] = table
+        struct.pack_into("<II", data, lvd + 264, len(table), 41)
+    calls = []
+    real = udf._vat
+
+    def counting(*args):
+        calls.append(args[3])
+        return real(*args)
+
+    monkeypatch.setattr(udf, "_vat", counting)
+    tracemalloc.start()
+    try:
+        volume = udf.parse(bytes(data))
+        _current, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    virtual_maps = [part for part in volume.maps if part.kind == "virtual"]
+    assert len(virtual_maps) == 40 and len({id(part.table) for part in virtual_maps}) == 1
+    assert calls == [0]  # the table was read (and the image scanned for it) once per map
+    assert peak < 16 << 20
+    assert iso.extract(bytes(data)) == [] and dict(iso.info(bytes(data)))["Hierarchy used"] == "UDF 2.50"
+
+
+def test_udf_vat_is_charged_and_stored_compactly(monkeypatch):
+    data = v.load("udf_empty_2.50.img")
+    volume = udf.parse(data)
+    part = volume.maps[1]
+    assert part.kind == "virtual" and isinstance(part.table, bytes) and len(part.table) % 4 == 0
+    reader = udf._Reader(data, volume, Budget(1 << 20))
+    start = volume.partitions[part.number]
+    for block in range(len(part.table) // 4):
+        mapped = struct.unpack_from("<I", part.table, 4 * block)[0]
+        if mapped == 0xFFFFFFFF:
+            with pytest.raises(ParseError, match="is not mapped"):
+                reader.physical(1, block)
+        else:
+            assert reader.physical(1, block) == (start + mapped) * volume.block_size
+    with pytest.raises(ParseError, match=f"virtual block {len(part.table) // 4} is not mapped"):
+        reader.physical(1, len(part.table) // 4)
+    budget = Budget(200, standalone=True)
+    reader = udf._Reader(data, volume, budget)
+    last = udf._last_used_sector(data, volume.block_size)
+    assert udf._vat(data, volume, reader, part.number, last) == part.table
+    assert budget.extracted == 160  # the VAT file's size
+    with pytest.raises(LimitError):  # a second table no longer fits the volume's metadata budget
+        udf._vat(data, volume, reader, part.number, last)
+    part.table = b"\xff\xff\xff\xff"
+    with pytest.raises(ParseError, match="virtual block 0 is not mapped"):
+        udf._Reader(data, volume, Budget(1 << 20)).physical(1, 0)
+    monkeypatch.setattr(udf, "Budget", lambda limit, **options: Budget(100, **options))
+    with pytest.raises(LimitError):
+        udf.parse(data)
+
+
+@pytest.mark.parametrize("region", ["logical volume descriptor", "VAT file entry"])
+def test_fuzz_udf_virtual_allocation_table(region):
+    data, lvds, vat = _udf_vat_image()
+    seed = bytes(data[:vat + 2048])  # the VAT file entry is the last recorded sector
+    start = lvds[0] if region == "logical volume descriptor" else vat
+    assert _fuzz.run(iso, [seed], focus=(start, start + 2048)) == _fuzz.ITERATIONS

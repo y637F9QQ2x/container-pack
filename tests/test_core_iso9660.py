@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import random
 import struct
 import time
+import tracemalloc
 
 import pytest
 
@@ -9,8 +11,8 @@ import _fuzz
 import _vectors as v
 import builders as b
 from container_pack.core import iso9660 as iso
-from container_pack.core.errors import LimitError, ParseError
-from container_pack.core.limits import MAX_DEPTH
+from container_pack.core.errors import Cancelled, LimitError, ParseError
+from container_pack.core.limits import MAX_DEPTH, cancellation
 
 PVD = 16 * 2048
 
@@ -496,3 +498,110 @@ def test_analytic_run_checks_match_the_listed_runs():
     huge = iso._Record(0, 1, (1 << 31) + 1, 0, 1, 0, b"F", b"")
     with pytest.raises(ParseError, match="too many units"):
         iso._Walker(b"", iso.Volume(False, 2048, 0, 0, 0, 0, 0, "", ""), False, 0, None)._shape(huge)
+
+
+# -- path tables: long names under deep chains ------------------------------------------------------------
+
+
+def _path_table_record(name: bytes, extent: int, parent: int) -> bytes:
+    return bytes([len(name), 0]) + struct.pack("<IH", extent, parent) + name + bytes(len(name) & 1)
+
+
+def _with_path_table(table: bytes, root_size: int = None):
+    """A small ISO whose primary volume's L path table is replaced by *table* (appended to the image)."""
+    image = bytearray(b.iso_image({"A.TXT": b"a"}))
+    location = len(image) // 2048
+    image += table + bytes(-len(table) % 2048)
+    _patch_u32_both(image, PVD + 132, len(table))
+    struct.pack_into("<I", image, PVD + 140, location)
+    if root_size is not None:
+        _patch_u32_both(image, PVD + 156 + 10, root_size)
+    return bytes(image), iso.read_volumes(bytes(image))[0]
+
+
+def _deep_path_table(leaves: int, chain: int = MAX_DEPTH - 1, name_length: int = 255) -> bytes:
+    """The root, a chain of *chain* nested directories with *name_length*-character names, then *leaves*
+    one-character directories under the deepest one (10 bytes each, each with a path of ~16 K characters)."""
+    extent = iso.read_volumes(b.iso_image({"A.TXT": b"a"}))[0].root_extent
+    table = bytearray(_path_table_record(b"\x00", extent, 1))
+    for level in range(chain):
+        table += _path_table_record(bytes([0x41 + level % 26]) * name_length, extent, level + 1)
+    table += _path_table_record(b"X", extent, chain + 1) * leaves
+    return bytes(table)
+
+
+def test_path_table_count_does_not_build_paths():
+    image, _volume = _with_path_table(_deep_path_table(20_000))
+    tracemalloc.start()
+    try:
+        rows = dict(iso.info(image))
+        _current, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert rows["Path table directories"] == str(1 + (MAX_DEPTH - 1) + 20_000)
+    assert peak < 16 << 20  # every directory's 16 K-character path was built just to be counted: 310 MiB
+
+
+def test_path_table_text_is_capped(monkeypatch):
+    small, volume = _with_path_table(_deep_path_table(10, chain=5, name_length=100))
+    uncapped = iso.parse_path_table(small, volume)
+    assert len(uncapped) == 16
+    monkeypatch.setattr(iso, "MAX_PATH_TABLE_TEXT", 3000)
+    capped = iso.parse_path_table(small, volume)
+    assert 0 < len(capped) < len(uncapped) and capped == uncapped[:len(capped)]
+    assert sum(len(path) for path, _extent in capped) <= 3000
+    monkeypatch.setattr(iso, "MAX_PATH_TABLE_TEXT", 1 << 20)
+    image, volume = _with_path_table(_deep_path_table(20_000), root_size=0)  # forces the path-table walk
+    assert sum(len(path) for path, _extent in iso.parse_path_table(image, volume)) <= 1 << 20
+    tracemalloc.start()
+    try:
+        entries = iso.extract(image)
+        _current, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert [e.name for e in entries] == ["A.TXT"]  # every directory record names the root extent: walked once
+    assert peak < 16 << 20
+
+
+def _random_path_table(rng: random.Random) -> bytes:
+    table = bytearray(_path_table_record(b"\x00", 20, 1))
+    count = 1
+    for _ in range(rng.randint(40, 160)):
+        name = rng.choice([b"D", b"x/y", b"//", b"N" * rng.randint(1, 40), b"\x00/", b"\x00a\x00/\x00b", b";1", b"."])
+        roll = rng.random()
+        parent = count if roll < 0.85 else rng.randint(1, count) if roll < 0.98 else count + rng.randint(1, 3)
+        table += _path_table_record(name, rng.randrange(1 << 32), parent)
+        count += 1
+    return bytes(table)
+
+
+def test_counted_and_built_path_tables_agree():
+    rng = random.Random(34)
+    seeds = [_random_path_table(rng) for _ in range(12)]
+    checked = deepest = 0
+    for _ in range(_fuzz.ITERATIONS):
+        table = _fuzz.mutate(rng.choice(seeds), rng)
+        image, volume = _with_path_table(table) if rng.random() < 0.05 else (table, iso.Volume(
+            rng.random() < 0.3, 2048, 0, 0, 0, rng.choice([len(table), len(table) // 2, 0xFFFFFFFF]), 0, "", "",
+            rng.random() < 0.1))
+        try:
+            paths = iso.parse_path_table(image, volume)
+            count = sum(1 for _record in iso._path_table_records(image, volume))
+        except ParseError:  # the only exception type allowed to escape
+            continue
+        assert count == len(paths)  # the text cap (64 M characters) is far away
+        assert all(path.count("/") < MAX_DEPTH for path, _extent in paths)
+        deepest += any(path.count("/") == MAX_DEPTH - 1 for path, _extent in paths)
+        checked += 1
+    assert checked > _fuzz.ITERATIONS // 2
+    assert deepest >= _fuzz.ITERATIONS // 50  # the depth rule is reached, with names that contain "/"
+
+
+def test_path_table_parsing_polls_for_cancellation():
+    image, volume = _with_path_table(_deep_path_table(5000, chain=1, name_length=1))
+    assert len(iso.parse_path_table(image, volume)) == 5002
+    with cancellation(lambda: True):
+        with pytest.raises(Cancelled):
+            iso.parse_path_table(image, volume)
+        with pytest.raises(Cancelled):
+            sum(1 for _record in iso._path_table_records(image, volume))

@@ -201,6 +201,8 @@ class _Unmarshal:
         self.pos = pos
         self.refs: List[object] = []
         self.budget = max(16, len(data) - pos)
+        # characters/bytes (strings) or items (scalars) that back-references repeat, charged against the budget
+        self.shared = 0
 
     def _take(self, count: int) -> bytes:
         if count < 0 or self.pos + count > len(self.data):
@@ -275,6 +277,13 @@ class _Unmarshal:
             if index >= len(self.refs) or self.refs[index] is None:
                 raise ParseError("invalid marshal back-reference")
             value = self.refs[index]
+            # A shared container would let a few bytes per level build arbitrarily deep chains and exponential
+            # DAGs (hash() and str() recurse through them in C); a real PYZ table only shares scalars.
+            if isinstance(value, (tuple, list, dict)):
+                raise ParseError("marshal back-reference to a container in the PYZ table of contents")
+            self.shared += len(value) if isinstance(value, (str, bytes)) else 1
+            if self.shared > self.budget:
+                raise ParseError("marshal back-references repeat more data than the PYZ table of contents holds")
         else:
             raise ParseError(f"unsupported marshal type {kind!r} in the PYZ table of contents")
         if slot >= 0:
@@ -320,7 +329,9 @@ def read_pyz(blob: bytes) -> Tuple[bytes, bool, Tuple[PyzEntry, ...]]:
         name, (typecode, offset, length) = item
         if isinstance(name, bytes):
             name = name.decode("utf-8", errors="replace")
-        entries.append(PyzEntry(str(name), typecode, offset, length))
+        if not isinstance(name, str):
+            raise ParseError("PYZ table of contents entry name is not a string")
+        entries.append(PyzEntry(name, typecode, offset, length))
     return magic, encrypted, tuple(entries)
 
 
@@ -369,6 +380,7 @@ def _pyz_entries(sink: Collector, budget: Budget, label: str, blob: bytes, versi
     key: Optional[bytes] = None
     failed_searches = 0  # encrypted entries no candidate decrypted
     added = 0
+    consumed = 0  # bytes of the archive the entries processed so far cover (a real PYZ stores each once)
     for item in entries:
         if item.typecode in (PYZ_PACKAGE, PYZ_NAMESPACE):
             path = item.name.replace(".", "/") + "/__init__.pyc"
@@ -381,6 +393,11 @@ def _pyz_entries(sink: Collector, budget: Budget, label: str, blob: bytes, versi
         if item.offset < 0 or item.length < 0 or item.offset + item.length > len(blob):
             sink.fail(name, "data lies outside the PYZ archive", declared_size=item.length)
             continue
+        if item.length > len(blob) - consumed:
+            sink.fail(name, "data overlaps other entries (the table references more bytes than the archive holds)",
+                      declared_size=item.length)
+            continue
+        consumed += item.length
         stored = blob[item.offset:item.offset + item.length]
         note = "encrypted with --key; decrypted" if encrypted else ""
         if encrypted:
@@ -426,6 +443,8 @@ def extract(data: bytes, max_decomp: int = DEFAULT_MAX_DECOMP) -> List[Entry]:
     version = _version(archive)
     sink = Collector(budget, entry_cap(len(data), 8))
     blobs: List[Tuple[TocEntry, str, bytes]] = []
+    referenced = 0  # bytes of the package the entries cover: a real CArchive stores each entry's data once
+    held = 0  # bytes of stored entries copied into blobs (checked against the limit before each copy)
     for item in archive.entries:
         name = item.name or "unnamed"
         kind = TYPE_CODES.get(item.type_code, f"type {item.type_code!r}")
@@ -433,10 +452,17 @@ def extract(data: bytes, max_decomp: int = DEFAULT_MAX_DECOMP) -> List[Entry]:
             sink.fail(name, f"data at {item.offset:#x} (+{item.stored_size:#x}) lies outside the package", kind,
                       declared_size=item.size)
             continue
-        stored = data[item.offset:item.offset + item.stored_size]
-        if item.compressed == 0:
-            blobs.append((item, name, stored))
+        if item.stored_size > archive.package_length - referenced:
+            sink.fail(name, "data overlaps other entries (the TOC references more bytes than the package holds)",
+                      kind, declared_size=item.size)
             continue
+        referenced += item.stored_size
+        if item.compressed == 0:
+            budget.require_output(held + item.stored_size, name)
+            held += item.stored_size
+            blobs.append((item, name, data[item.offset:item.offset + item.stored_size]))
+            continue
+        stored = data[item.offset:item.offset + item.stored_size]
         if item.compressed != 1:
             sink.fail(name, f"unknown compression flag {item.compressed}", kind, declared_size=item.size)
             continue

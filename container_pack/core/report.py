@@ -120,10 +120,15 @@ def render(source: str, analysis: Analysis, max_rows: int = MAX_ROWS, *, hint: s
     md.append("")
     text.append("")
     if analysis.info:
+        shown = analysis.info[:max_rows]
         md += ["| Property | Value |", "|---|---|"]
-        md += [f"| {md_escape(key)} | {md_escape(value)} |" for key, value in analysis.info]
+        md += [f"| {md_escape(key)} | {md_escape(value)} |" for key, value in shown]
+        text += [f"{printable(key)}: {printable(value)}" for key, value in shown]
+        if len(analysis.info) > max_rows:
+            more = f"... {len(analysis.info) - max_rows} more properties not shown."
+            md += ["", more]
+            text.append(more)
         md.append("")
-        text += [f"{printable(key)}: {printable(value)}" for key, value in analysis.info]
         text.append("")
     if not entries:
         return "\n".join(md) + "\n", "\n".join(text) + "\n"

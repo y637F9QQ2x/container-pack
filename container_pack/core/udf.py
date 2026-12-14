@@ -105,7 +105,7 @@ class _Partition:
     kind: str  # "physical", "metadata", "sparable", "virtual"
     number: int
     metadata_file: int = 0
-    table: Optional[Tuple[int, ...]] = None  # virtual allocation table (virtual partitions)
+    table: Optional[bytes] = None  # virtual allocation table (virtual partitions): little-endian 32-bit entries
 
 
 @dataclass
@@ -200,9 +200,12 @@ class _Reader:
         if part.kind == "virtual":
             if part.table is None:
                 raise ParseError("UDF: virtual partition without a virtual allocation table")
-            if block >= len(part.table) or part.table[block] == 0xFFFFFFFF:
+            if 4 * block + 4 > len(part.table):
                 raise ParseError(f"UDF: virtual block {block} is not mapped")
-            block = part.table[block]
+            mapped = struct.unpack_from("<I", part.table, 4 * block)[0]
+            if mapped == 0xFFFFFFFF:
+                raise ParseError(f"UDF: virtual block {block} is not mapped")
+            block = mapped
         if part.kind == "metadata":
             return self._metadata_offset(partition_ref, part, block)
         start = self.volume.partitions.get(part.number)
@@ -424,13 +427,16 @@ def _last_used_sector(data: bytes, block_size: int) -> int:
     return 0
 
 
-def _vat(data: bytes, volume: Volume, reader: "_Reader", number: int) -> Tuple[int, ...]:
-    """The virtual allocation table: the last recorded file entry of type 248 (UDF 2.00+ VAT)."""
+def _vat(data: bytes, volume: Volume, reader: "_Reader", number: int, last: int) -> bytes:
+    """The virtual allocation table: the last recorded file entry of type 248 (UDF 2.00+ VAT).
+
+    *last* is the image's last used sector.  The table is returned as its raw little-endian 32-bit
+    entries and charged to the reader's budget.
+    """
     physical = next((i for i, p in enumerate(volume.maps) if p.kind == "physical" and p.number == number), None)
     start = volume.partitions.get(number)
     if physical is None or start is None:
         raise ParseError("UDF: virtual partition without a physical partition")
-    last = _last_used_sector(data, volume.block_size)
     for sector in range(last, max(start, last - 256) - 1, -1):
         pos = sector * volume.block_size
         raw = data[pos:pos + 32]
@@ -439,13 +445,15 @@ def _vat(data: bytes, volume: Volume, reader: "_Reader", number: int) -> Tuple[i
         if raw[27] != 248:
             continue
         node = reader.node(physical, sector - start)
+        if node.size > len(data):  # a real VAT is recorded in the image
+            raise ParseError("UDF: virtual allocation table is larger than the image")
         table = reader.content(node)
+        reader.budget.charge_output(len(table), "UDF virtual allocation table")
         if len(table) < 152:
             raise ParseError("UDF: truncated virtual allocation table")
         header = struct.unpack_from("<H", table)[0]
         entries = table[header:]
-        count = len(entries) // 4
-        return struct.unpack(f"<{count}I", entries[:4 * count])
+        return bytes(entries[:len(entries) & ~3])
     raise ParseError("UDF: virtual allocation table not found (only UDF 2.00+ VAT files are supported)")
 
 
@@ -521,9 +529,15 @@ def parse(data: bytes) -> Volume:
     volume = Volume(block_size, revision, _dstring(pvd[24:56]) if pvd is not None else "",
                     _dstring(lvd[84:212]), partitions, maps, (0, 0), notes)
     reader = _Reader(data, volume, Budget(1 << 26, standalone=True))  # volume metadata only
+    tables: Dict[int, bytes] = {}  # one VAT per partition number, however many maps repeat it
+    last: Optional[int] = None
     for part in maps:
         if part.kind == "virtual":
-            part.table = _vat(data, volume, reader, part.number)
+            if part.number not in tables:
+                if last is None:
+                    last = _last_used_sector(data, block_size)
+                tables[part.number] = _vat(data, volume, reader, part.number, last)
+            part.table = tables[part.number]
     fsd = reader.tagged(reader.physical(fsd_ref, fsd_block), 512, "file set descriptor")
     if struct.unpack_from("<H", fsd)[0] != TAG_FSD:
         raise ParseError("UDF: the logical volume does not point at a file set descriptor")

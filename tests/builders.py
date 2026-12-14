@@ -1027,6 +1027,129 @@ def squashfs_shared_listing(count: int) -> bytes:
     return bytes(data)
 
 
+def _sq_listing(entries: Sequence[Tuple[str, int, int, int]]) -> bytes:
+    """A SquashFS 4.0 directory listing of ``(name, inode reference, inode number, type)`` entries."""
+    out = bytearray()
+    index = 0
+    while index < len(entries):
+        start_block = entries[index][1] >> 16
+        base = entries[index][2]
+        run = []
+        while (index < len(entries) and len(run) < 256 and entries[index][1] >> 16 == start_block
+               and abs(entries[index][2] - base) < 32767):
+            run.append(entries[index])
+            index += 1
+        out += struct.pack("<III", len(run) - 1, start_block, base)
+        for name, ref, number, kind in run:
+            raw = name.encode("utf-8")
+            out += struct.pack("<HhHH", ref & 0xFFFF, number - base, kind, len(raw) - 1) + raw
+    return bytes(out)
+
+
+def _sq_ldir(number: int, listing_size: int, block: int = 0, offset: int = 0) -> bytes:
+    """An extended directory inode (type 8) for a listing of *listing_size* bytes at (*block*, *offset*)."""
+    return (struct.pack("<HHHHII", 8, 0o040755, 0, 0, 0, number)
+            + struct.pack("<IIIIHHI", 2, listing_size + 3, block, 1, 0, offset, 0xFFFFFFFF))
+
+
+def _sq_assemble(inode_table: bytes, directory_table: bytes, root_ref: int, inodes: int, comp: str = "gzip",
+                 block_size: int = 4096, data: bytes = b"", fragments: Sequence[Tuple[int, int]] = ()) -> bytes:
+    """Superblock, *data* (at offset 96), the encoded inode and directory tables, fragment and id tables."""
+    compress = _sq_compressor(comp)
+    image = bytearray(96) + data
+    inode_start = len(image)
+    image += inode_table
+    directory_start = len(image)
+    image += directory_table
+    fragment_table = len(image)
+    if fragments:
+        fragment_meta = _SqMeta(compress)
+        for start, word in fragments:
+            fragment_meta.write(struct.pack("<QII", start, word, 0))
+        meta_start = len(image)
+        blob = fragment_meta.finish()
+        image += blob
+        pointers = []
+        pos = 0
+        while pos < len(blob):
+            pointers.append(meta_start + pos)
+            pos += 2 + (struct.unpack_from("<H", blob, pos)[0] & 0x7FFF)
+        fragment_table = len(image)
+        image += b"".join(struct.pack("<Q", p) for p in pointers)
+    id_meta = _SqMeta(compress)
+    id_meta.write(struct.pack("<I", 0))
+    id_start = len(image)
+    image += id_meta.finish()
+    id_table = len(image)
+    image += struct.pack("<Q", id_start)
+    flags = 0x000B if comp == "none" else 0
+    struct.pack_into("<IIIIIHHHHHHQQQQQQQQ", image, 0, SQ_MAGIC, inodes, 0, block_size, len(fragments),
+                     _SQ_COMP_ID[comp], block_size.bit_length() - 1, flags, 1, 4, 0, root_ref, len(image), id_table,
+                     SQ_NOT_SET, inode_start, directory_start, fragment_table, SQ_NOT_SET)
+    return bytes(image)
+
+
+def squashfs_shared_fragment(count: int, block_size: int = 4096, stored: bool = True) -> bytes:
+    """A hostile SquashFS 4.0 image: *count* one-byte files, each with its own fragment index, whose
+    fragment-table entries all name the same block (stored, or gzip-compressed with *stored* false).
+
+    File ``f<i>`` holds byte ``i % block_size`` of that block.
+    """
+    block = bytes(range(256)) * (block_size // 256)
+    packed = block if stored else zlib.compress(block, 9)
+    word = len(block) | 0x01000000 if stored else len(packed)
+    inodes = _SqMeta(_sq_compressor("gzip"))
+    listing = []
+    for index in range(count):
+        position = inodes.position()
+        inodes.write(struct.pack("<HHHHII", 2, 0o100644, 0, 0, 0, index + 2)
+                     + struct.pack("<IIII", 0, index, index % block_size, 1))
+        listing.append((f"f{index:06d}", position[0] << 16 | position[1], index + 2, 2))
+    raw_listing = _sq_listing(listing)
+    root_block, root_offset = inodes.position()
+    inodes.write(_sq_ldir(1, len(raw_listing)))
+    directories = _SqMeta(_sq_compressor("gzip"))
+    directories.write(raw_listing)
+    return _sq_assemble(inodes.finish(), directories.finish(), root_block << 16 | root_offset, count + 1,
+                        block_size=block_size, data=packed, fragments=[(96, word)] * count)
+
+
+def squashfs_stored_metadata_run(count: int) -> bytes:
+    """A hostile SquashFS 4.0 image: the root lists *count* entries whose inode references name distinct even
+    offsets of a run of ``00 a0`` bytes, each of which reads as the header of a stored 8 KiB metadata block
+    (and its first inode as type 0xa000)."""
+    root = _SqMeta(lambda block: None)
+    run_start = 2 + 40  # the root inode's stored metadata block comes first
+    listing = _sq_listing([(f"e{index:06d}", (run_start + 2 * index) << 16, index + 2, 2) for index in range(count)])
+    root.write(_sq_ldir(1, len(listing)))
+    inode_table = root.finish()
+    assert len(inode_table) == run_start
+    inode_table += b"\x00\xa0" * (count + 4100)  # every referenced block has its full 8 KiB inside the run
+    directories = _SqMeta(_sq_compressor("gzip"))
+    directories.write(listing)
+    return _sq_assemble(inode_table, directories.finish(), 0, count + 1)
+
+
+def squashfs_nested_shared_listing(depth: int = 64, extra: int = 1000, comp: str = "gzip") -> bytes:
+    """A hostile SquashFS 4.0 image: the root and *depth* directories ``d01``... are extended directory inodes
+    that all share one listing: ``d01``...``d<depth>`` followed by *extra* entries naming the root again.
+
+    The walk descends ``d01/d02/...`` *depth* levels, and every level iterates the same long listing.
+    """
+    inode_size = 40  # an extended directory inode: 16-byte header + 24-byte body
+    assert (depth + 1) * inode_size <= 8192  # all inodes in the first metadata block: reference = position
+    entries = [(f"d{level:02d}", level * inode_size, level + 1, 1) for level in range(1, depth + 1)]
+    entries += [("a", 0, 1, 1)] * extra
+    listing = _sq_listing(entries)
+    inodes = _SqMeta(_sq_compressor(comp))
+    for level in range(depth + 1):
+        assert inodes.position() == (0, level * inode_size)
+        inodes.write(_sq_ldir(level + 1, len(listing)))
+    directories = _SqMeta(_sq_compressor(comp))
+    directories.write(listing)
+    return _sq_assemble(inodes.finish(), directories.finish(), 0, depth + 1, comp=comp)
+
+
 # ---------------------------------------------------------------------------
 # LZX  ([MS-PATCH] and the Cabinet SDK's LZX format description)
 # ---------------------------------------------------------------------------

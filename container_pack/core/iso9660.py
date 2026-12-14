@@ -40,7 +40,7 @@ import datetime
 import struct
 from dataclasses import dataclass, field
 from types import MappingProxyType
-from typing import Callable, Dict, List, Optional, Set, Tuple
+from typing import Callable, Dict, Iterator, List, Optional, Set, Tuple
 
 from . import udf
 from .errors import LimitError, ParseError
@@ -73,6 +73,8 @@ FLAG_ASSOCIATED = 0x04
 FLAG_MULTI_EXTENT = 0x80
 
 MIN_RECORD = 34
+#: Characters of path strings :func:`parse_path_table` builds (a disc with 100,000 directories needs ~6 M).
+MAX_PATH_TABLE_TEXT = 64 << 20
 MAX_CE_HOPS = 16
 MAX_CE_LENGTH = 4 * SECTOR
 MAX_BOOT_ENTRIES = 64
@@ -658,32 +660,56 @@ class _Walker:
             self.entries(path, records, False)
 
 
-def parse_path_table(data: bytes, volume: Volume) -> List[Tuple[str, int]]:
-    """Directories listed by the L-type path table as ``(path, extent)``, root first."""
+def _path_table_records(data: bytes, volume: Volume) -> Iterator[Tuple[int, str, int]]:
+    """``(parent number, name, extent)`` of each directory of the L-type path table, root first.
+
+    No path strings are built: the nesting depth of each directory (the ``/`` count of its path) is
+    tracked as a number, so counting the directories costs a few bytes per entry.
+    """
     data = as_bytes(data)
     start = volume.path_table_lba * volume.block_size
-    size = volume.path_table_size
-    if start >= len(data) or size == 0:
-        return []
-    table = data[start:start + size]
-    paths: List[str] = []
-    result: List[Tuple[str, int]] = []
-    pos = 0
-    while pos + 8 <= len(table) and len(result) < entry_cap(len(table), 10):
-        name_len = table[pos]
-        extent = _u32(table, pos + 2)
-        parent = _U16.unpack_from(table, pos + 6)[0]
-        if name_len == 0 or pos + 8 + name_len > len(table):
+    if start >= len(data) or volume.path_table_size == 0:
+        return
+    end = min(len(data), start + volume.path_table_size)  # read in place: the size field is not trusted
+    cap = entry_cap(end - start, 10)
+    slashes: List[int] = []  # per directory: the "/" count of its path ("" for the root)
+    pos = start
+    while pos + 8 <= end and len(slashes) < cap:
+        name_len = data[pos]
+        extent = _u32(data, pos + 2)
+        parent = _U16.unpack_from(data, pos + 6)[0]
+        if name_len == 0 or pos + 8 + name_len > end:
             break
-        raw = table[pos + 8:pos + 8 + name_len]
+        raw = data[pos + 8:pos + 8 + name_len]
         pos += 8 + name_len + (name_len & 1)
-        if not paths:
-            path = ""  # directory number 1 is the root
-        elif 1 <= parent <= len(paths):
-            path = join(paths[parent - 1], _iso_name(raw, volume.joliet, volume.enhanced) or "_")
+        if not slashes:
+            name, depth = "", 0  # directory number 1 is the root
+        elif 1 <= parent <= len(slashes):
+            name = _iso_name(raw, volume.joliet, volume.enhanced) or "_"
+            # only the root's path is empty, so join() inserts a "/" under any other parent
+            depth = name.count("/") + (0 if parent == 1 else slashes[parent - 1] + 1)
         else:
             break  # parents always precede their children
-        if path.count("/") >= MAX_DEPTH:
+        if depth >= MAX_DEPTH:
+            break
+        slashes.append(depth)
+        if not len(slashes) & 0xFFF:
+            check_cancelled()
+        yield parent, name, extent
+
+
+def parse_path_table(data: bytes, volume: Volume) -> List[Tuple[str, int]]:
+    """Directories listed by the L-type path table as ``(path, extent)``, root first.
+
+    The list stops early once its paths would hold more than :data:`MAX_PATH_TABLE_TEXT` characters.
+    """
+    paths: List[str] = []
+    result: List[Tuple[str, int]] = []
+    text = 0
+    for parent, name, extent in _path_table_records(data, volume):
+        path = join(paths[parent - 1], name) if paths else ""
+        text += len(path)
+        if text > MAX_PATH_TABLE_TEXT:
             break
         paths.append(path)
         result.append((path, extent))
@@ -922,7 +948,7 @@ def info(data: bytes) -> List[Tuple[str, str]]:
             ("Volume size (blocks)", str(primary.space_size)),
             ("Joliet", "yes" if session.joliet is not None else "no"),
             ("ISO 9660 hierarchy", label),
-            ("Path table directories", str(len(parse_path_table(view, volume)))),
+            ("Path table directories", str(sum(1 for _record in _path_table_records(view, volume)))),
         ]
         if len(layout.sessions) > 1:
             rows.append(("Sessions", f"{len(layout.sessions)} (the last, at sector {session.sector}, is shown)"))

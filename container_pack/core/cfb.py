@@ -77,6 +77,12 @@ _SUMMARY_NAMES = MappingProxyType({
 })
 _DOC_SUMMARY_NAMES = MappingProxyType({2: "Category", 14: "Manager", 15: "Company"})
 _VT_I2, _VT_I4, _VT_BSTR, _VT_BOOL, _VT_UI4, _VT_LPSTR, _VT_LPWSTR, _VT_FILETIME = 2, 3, 8, 11, 19, 30, 31, 64
+#: Properties decoded per property set section (a summary information set holds about 20).
+MAX_PROPERTIES = 256
+#: Characters (bytes of a code-page string) decoded per string property value.
+MAX_PROPERTY_TEXT = 4096
+
+
 @dataclass(frozen=True)
 class DirEntry:
     index: int
@@ -109,10 +115,26 @@ def _filetime(value: int) -> Optional[str]:
             f"{stamp.hour:02d}:{stamp.minute:02d}:{stamp.second:02d} UTC")
 
 
+def _string_value(section: bytes, body: int, kind: int, codepage: int) -> str:
+    """A code-page (``VT_LPSTR``/``VT_BSTR``) or ``VT_LPWSTR`` string at *body*, cut to :data:`MAX_PROPERTY_TEXT`."""
+    length = min(struct.unpack_from("<I", section, body)[0], MAX_PROPERTY_TEXT)
+    if kind == _VT_LPWSTR:  # the length counts UTF-16 code units
+        return utf16le(section[body + 4:body + 4 + 2 * length]).split("\x00", 1)[0]
+    raw = section[body + 4:body + 4 + length]
+    if codepage == 1200:  # CP_WINUNICODE: the code-page string holds UTF-16LE
+        return utf16le(raw[:len(raw) & ~1]).split(chr(0), 1)[0]
+    codec = "utf-8" if codepage == 65001 else f"cp{codepage}"
+    try:
+        return raw.split(b"\x00", 1)[0].decode(codec, errors="replace")
+    except LookupError:
+        return raw.split(b"\x00", 1)[0].decode("latin-1")
+
+
 def property_set(data: bytes) -> List[Tuple[int, object]]:
     """``(property id, value)`` pairs of the first section of an [MS-OLEPS] property set stream.
 
-    Strings, integers, booleans and FILETIMEs are decoded; other types are skipped.
+    Strings, integers, booleans and FILETIMEs are decoded; other types are skipped.  At most
+    :data:`MAX_PROPERTIES` properties are decoded and each string is cut to :data:`MAX_PROPERTY_TEXT`.
     Raises :class:`ParseError` when *data* is not a property set.
     """
     if len(data) < 48 or struct.unpack_from("<H", data)[0] != 0xFFFE:
@@ -127,9 +149,11 @@ def property_set(data: bytes) -> List[Tuple[int, object]]:
     section = data[start:start + min(size, len(data) - start)]
     if 8 + 8 * properties > len(section):
         raise ParseError("property set section is truncated")
-    entries = [struct.unpack_from("<II", section, 8 + 8 * i) for i in range(properties)]
+    entries = [struct.unpack_from("<II", section, 8 + 8 * i) for i in range(min(properties, MAX_PROPERTIES))]
     codepage = 1252
     values: List[Tuple[int, object]] = []
+    # Entries may all point at one long string: each distinct value is decoded once and shared.
+    strings: Dict[Tuple[int, int, int], str] = {}
     for pid, offset in entries:
         if offset + 4 > len(section):
             continue
@@ -145,22 +169,11 @@ def property_set(data: bytes) -> List[Tuple[int, object]]:
             value = struct.unpack_from("<i" if kind == _VT_I4 else "<I", section, body)[0]
         elif kind == _VT_BOOL and body + 2 <= len(section):
             value = struct.unpack_from("<h", section, body)[0] != 0
-        elif kind in (_VT_LPSTR, _VT_BSTR) and body + 4 <= len(section):
-            length = struct.unpack_from("<I", section, body)[0]
-            raw = section[body + 4:body + 4 + min(length, len(section))]
-            if codepage == 1200:  # CP_WINUNICODE: the code-page string holds UTF-16LE
-                value = utf16le(raw[:len(raw) & ~1]).split(chr(0), 1)[0]
-                values.append((pid, value))
-                continue
-            codec = "utf-8" if codepage == 65001 else f"cp{codepage}"
-            try:
-                value = raw.split(b"\x00", 1)[0].decode(codec, errors="replace")
-            except LookupError:
-                value = raw.split(b"\x00", 1)[0].decode("latin-1")
-        elif kind == _VT_LPWSTR and body + 4 <= len(section):
-            length = struct.unpack_from("<I", section, body)[0]
-            raw = section[body + 4:body + 4 + 2 * min(length, len(section))]
-            value = utf16le(raw).split("\x00", 1)[0]
+        elif kind in (_VT_LPSTR, _VT_BSTR, _VT_LPWSTR) and body + 4 <= len(section):
+            key = (offset, kind, codepage)
+            value = strings.get(key)
+            if value is None:
+                value = strings[key] = _string_value(section, body, kind, codepage)
         elif kind == _VT_FILETIME and body + 8 <= len(section):
             value = struct.unpack_from("<Q", section, body)[0]
         if value is not None:
@@ -518,9 +531,11 @@ def info(data: bytes) -> List[Tuple[str, str]]:
     orphans = sum(1 for e in cfb.entries if e.kind == TYPE_STREAM and e.index not in reached)
     if orphans:
         rows.append(("Orphaned streams", str(orphans)))
+    decoded: Set[str] = set()  # each property set once, however many directory entries repeat its name
     for path, entry, _problem in cfb.walk():
-        if entry is None or entry.name not in (SUMMARY, DOC_SUMMARY) or "/" in path:
+        if entry is None or entry.name not in (SUMMARY, DOC_SUMMARY) or "/" in path or entry.name in decoded:
             continue
+        decoded.add(entry.name)
         try:
             rows.extend(_property_rows(cfb.read_stream(entry),
                                        _SUMMARY_NAMES if entry.name == SUMMARY else _DOC_SUMMARY_NAMES))

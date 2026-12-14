@@ -3,15 +3,16 @@ from __future__ import annotations
 import random
 import struct
 import time
+import tracemalloc
 
 import pytest
 
 import _fuzz
 import _vectors as v
 import builders as b
-from container_pack.core import decompress, squashfs
-from container_pack.core.errors import LimitError, ParseError
-from container_pack.core.limits import MAX_DEPTH, Budget
+from container_pack.core import decompress, registry, squashfs
+from container_pack.core.errors import Cancelled, LimitError, ParseError
+from container_pack.core.limits import MAX_DEPTH, Budget, cancellation
 
 needs_zstd = pytest.mark.skipif(not decompress.zstd_available(), reason="compression.zstd needs Python 3.14+")
 
@@ -351,3 +352,146 @@ def test_walking_shared_listings_polls_for_cancellation():
     with cancellation(lambda: True):
         with pytest.raises(Cancelled):
             squashfs.extract(data)
+
+
+# -- caches hold only charged (decompressed) blocks ---------------------------------------------------------
+
+
+def _traced_extract(data: bytes, **options):
+    tracemalloc.start()
+    try:
+        entries = squashfs.extract(data, **options)
+        _current, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    return entries, peak
+
+
+def test_stored_fragments_are_not_copied_per_index():
+    block_size = 128 << 10
+    data = b.squashfs_shared_fragment(2000, block_size)
+    entries, peak = _traced_extract(data, max_decomp=64 << 20)
+    block = bytes(range(256)) * (block_size // 256)
+    assert [e.data for e in entries] == [block[index:index + 1] for index in range(2000)]
+    assert peak < 32 << 20  # each fragment index cached its own 128 KiB copy of the block: 256 MiB
+
+
+def test_stored_metadata_blocks_are_not_cached_per_position():
+    entries, peak = _traced_extract(b.squashfs_stored_metadata_run(4000))
+    assert len(entries) == 4000 and all(e.error == "unknown inode type 40960" for e in entries)
+    assert peak < 16 << 20  # each position cached an 8 KiB copy of a stored metadata block: 32 MiB
+
+
+def test_one_compressed_fragment_named_by_many_indices_is_inflated_once():
+    data = b.squashfs_shared_fragment(300, 1 << 20, stored=False)
+    block = bytes(range(256)) * 4096
+    entries = squashfs.extract(data, max_decomp=4 << 20)  # each index inflated the 1 MiB block again
+    assert [e.data for e in entries] == [block[index:index + 1] for index in range(300)]
+    analysis = registry.analyze(data, registry.get("squashfs"), max_decomp=4 << 20)
+    assert len(analysis.entries) == 300 and analysis.inflated < 2 << 20
+
+
+# -- listings are read lazily ---------------------------------------------------------------------------------
+
+
+def test_a_listing_shared_by_nested_directories_is_not_materialised(monkeypatch):
+    data = b.squashfs_nested_shared_listing(MAX_DEPTH, 200_000)
+    assert len(data) < 64 << 10
+    monkeypatch.setattr(squashfs, "MAX_ENTRIES", 10_000)  # stop the walk after 40,000 listing entries
+    entries, peak = _traced_extract(data)
+    assert peak < 64 << 20  # each of the 65 levels held its own parsed copy of the listing: about 1.3 GB
+    assert len(entries.directories) == MAX_DEPTH
+    assert entries[-1].error.endswith("the walk stopped")
+    assert entries[-1].name == "/".join(f"d{level:02d}" for level in range(1, MAX_DEPTH + 1)) + "/"
+
+
+def test_listing_parsing_polls_for_cancellation(monkeypatch):
+    data = b.squashfs_nested_shared_listing(MAX_DEPTH, 50_000, comp="none")  # 450 KB: nothing is inflated
+    requested = []
+    real = squashfs._Image.read_meta
+
+    def counting(self, pos, offset, length):
+        requested.append(length)
+        return real(self, pos, offset, length)
+
+    monkeypatch.setattr(squashfs._Image, "read_meta", counting)
+    calls = []
+    with cancellation(lambda: calls.append(1) or len(calls) > 1):
+        with pytest.raises(Cancelled):
+            squashfs.extract(data)
+    assert len(calls) == 2
+    assert len(requested) < 3 * 8192
+    assert sum(requested) < 256 << 10  # each level read the whole 450 KB listing before the first poll
+
+
+def _listing_headers(image: squashfs._Image, node) -> list:
+    """``(offset, entry count)`` of each header of a directory's (4.0) listing."""
+    raw, _pos, _offset = image.read_meta(image.sb.directory_table + node.dir_block, node.dir_offset,
+                                         node.dir_size - 3)
+    headers, pos = [], 0
+    while pos + 12 <= len(raw):
+        count = struct.unpack_from("<I", raw, pos)[0] + 1
+        headers.append((pos, count))
+        pos += 12
+        for _ in range(count):
+            pos += 8 + struct.unpack_from("<H", raw, pos + 6)[0] + 1
+    return headers
+
+
+def test_damage_inside_a_subdirectory_listing_keeps_the_entries_before_it():
+    files = {"a.txt": b"a", "z.txt": b"z"}
+    files.update({f"sub/f{index:03d}": bytes([index & 0xFF]) for index in range(300)})
+    data = bytearray(b.squashfs_image(files, comp="none"))
+    image = _image(bytes(data))
+    sub = image.inode(dict(image.listing(image.inode(image.sb.root_inode)))["sub"])
+    (_first, intact), (second, _count) = _listing_headers(image, sub)[:2]
+    assert sub.dir_block == 0 and sub.dir_offset + second + 12 <= 8192  # inside the first stored block
+    struct.pack_into("<I", data, image.sb.directory_table + 2 + sub.dir_offset + second, 300)
+    entries = {e.name: e for e in squashfs.extract(bytes(data))}
+    assert entries["sub"].error == "directory header claims 301 entries"
+    assert entries["a.txt"].data == b"a" and entries["z.txt"].data == b"z"
+    kept = sorted(name for name in entries if name.startswith("sub/"))
+    assert kept == sorted(files)[1:1 + intact]  # the whole subdirectory was lost before
+    assert all(entries[name].data == files[name] for name in kept)
+
+
+def _legacy_listing_bytes(entries, count=None):
+    """A little-endian SquashFS 3.x listing: a 9-byte header and 5-byte entries (bit fields, LSB first)."""
+    count = len(entries) if count is None else count
+    out = (count - 1 | 0x1234 << 8).to_bytes(9, "little")
+    for name, offset, size in entries:
+        out += (offset | 2 << 13 | size << 16).to_bytes(5, "little") + name
+    return out
+
+
+def _legacy_listing(raw: bytes, length: int = None):
+    image = _image(v.load("sq3_le.sqfs"))
+    image._meta[1 << 40] = (raw, (1 << 40) + 1)  # a decoded metadata block the listing is read from
+    return list(image._legacy_listing(1 << 40, 0, len(raw) if length is None else length))
+
+
+def test_legacy_listings_are_read_lazily(monkeypatch):
+    good = _legacy_listing_bytes([(b"ab", 5, 1), (b"c", 9, 0)])
+    assert _legacy_listing(good) == [("ab", 0x1234 << 16 | 5), ("c", 0x1234 << 16 | 9)]
+    with pytest.raises(ParseError, match="truncated directory entry"):
+        _legacy_listing(_legacy_listing_bytes([(b"ab", 5, 1)], count=2))
+    with pytest.raises(ParseError, match="oversized directory entry name"):
+        _legacy_listing(_legacy_listing_bytes([(b"ab", 5, 200)]))
+    monkeypatch.setattr(squashfs, "MAX_DIR_RUN", 1)
+    with pytest.raises(ParseError, match="claims 2 entries"):
+        _legacy_listing(good)
+
+
+def test_fuzz_hostile_layouts():
+    seeds = [
+        b.squashfs_shared_fragment(24, 4096),
+        b.squashfs_shared_fragment(24, 4096, stored=False),
+        b.squashfs_stored_metadata_run(24),
+        b.squashfs_nested_shared_listing(6, 12),
+    ]
+    assert _fuzz.run(squashfs, seeds) == _fuzz.ITERATIONS
+
+
+def test_fuzz_nested_shared_listing():
+    seed = b.squashfs_nested_shared_listing(8, 24, comp="none")
+    assert _fuzz.run(squashfs, [seed], seed=32) == _fuzz.ITERATIONS

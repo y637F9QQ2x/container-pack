@@ -36,7 +36,7 @@ import lzma
 import struct
 from dataclasses import dataclass, field
 from types import MappingProxyType
-from typing import Dict, Iterator, List, Optional, Set, Tuple
+from typing import Dict, Iterator, List, Optional, Set, Tuple, Union
 
 from . import decompress
 from .errors import LimitError, ParseError
@@ -79,6 +79,9 @@ _LINKS = (T_SYMLINK, T_LSYMLINK)
 # A directory header covers at most 256 entries, a name is at most 256 bytes.
 MAX_DIR_RUN = 256
 MAX_NAME = 256
+
+#: A block of the image: a view of the image's bytes (stored blocks) or decompressed bytes.
+_Block = Union[bytes, memoryview]
 
 
 # -- legacy (2.x / 3.x) record layouts: (field, bit position, width) -----------------------
@@ -245,6 +248,7 @@ class _Inode:
 class _Image:
     def __init__(self, data: bytes, budget: Budget) -> None:
         self.data = data
+        self.view = memoryview(data)  # stored blocks are handed out as views: no copy per use
         self.budget = budget
         self.sb = parse_superblock(data)
         if self.sb.compression not in COMPRESSORS:
@@ -254,8 +258,10 @@ class _Image:
         self.layout = _LEGACY.get(self.sb.version[0]) if self.sb.legacy else None
         self.meta_skip = 1 if self.sb.legacy and self.sb.flags & FLAG_CHECK else 0
         self.vendor_lzma = False
+        # Only decompressed blocks are cached: each was charged to the budget once, so the caches stay
+        # within the limit.  Stored blocks are views of the image, recomputed on every use.
         self._meta: Dict[int, Tuple[bytes, int]] = {}
-        self._fragments: Dict[int, bytes] = {}
+        self._fragments: Dict[Tuple[int, int], bytes] = {}  # by (start, size word): shared blocks inflate once
 
     # -- decompression ------------------------------------------------------
 
@@ -288,7 +294,7 @@ class _Image:
 
     # -- metadata -------------------------------------------------------------
 
-    def meta_block(self, pos: int) -> Tuple[bytes, int]:
+    def meta_block(self, pos: int) -> Tuple[_Block, int]:
         """Uncompressed metadata block at absolute *pos* and the position of the next block."""
         cached = self._meta.get(pos)
         if cached is not None:
@@ -300,11 +306,9 @@ class _Image:
         body = pos + 2 + self.meta_skip
         if size == 0 or size > METADATA_SIZE or size > len(self.data) - body:
             raise ParseError(f"invalid metadata block at {pos:#x}")
-        blob = self.data[body:body + size]
         if header & META_UNCOMPRESSED:
-            block = blob
-        else:
-            block = self._decompress(blob, METADATA_SIZE, f"metadata block at {pos:#x}")
+            return self.view[body:body + size], body + size
+        block = self._decompress(self.data[body:body + size], METADATA_SIZE, f"metadata block at {pos:#x}")
         result = (block, body + size)
         self._meta[pos] = result
         return result
@@ -417,66 +421,65 @@ class _Image:
         raw, pos, offset = self.read_meta(pos, offset, f["target_size"])
         return _Inode(kind, target=raw.decode("utf-8", errors="replace"))
 
-    def listing(self, node: _Inode) -> List[Tuple[str, int]]:
-        """``(name, inode reference)`` for each entry of a directory inode."""
+    def listing(self, node: _Inode) -> Iterator[Tuple[str, int]]:
+        """``(name, inode reference)`` for each entry of a directory inode, parsed as it is iterated.
+
+        The listing is read with a cursor straight from the metadata blocks, so a walk keeps no copy of
+        any listing alive, however many directories share one.
+        """
         bias = 3 if self.layout is None else self.layout["dir_bias"]
-        if node.dir_size <= bias:
-            return []
-        raw, _pos, _offset = self.read_meta(self.sb.directory_table + node.dir_block, node.dir_offset,
-                                            node.dir_size - bias)
+        remaining = node.dir_size - bias
+        pos, offset = self.sb.directory_table + node.dir_block, node.dir_offset
         if self.layout is not None:
-            return self._legacy_listing(raw)
-        result: List[Tuple[str, int]] = []
-        pos = 0
-        while pos + 12 <= len(raw):
-            count, start, _inode_base = struct.unpack_from("<III", raw, pos)
-            pos += 12
+            yield from self._legacy_listing(pos, offset, remaining)
+            return
+        while remaining >= 12:
+            raw, pos, offset = self.read_meta(pos, offset, 12)
+            remaining -= 12
+            count, start, _inode_base = struct.unpack("<III", raw)
             if count + 1 > MAX_DIR_RUN:
                 raise ParseError(f"directory header claims {count + 1} entries")
             for _ in range(count + 1):
-                if pos + 8 > len(raw):
+                if remaining < 8:
                     raise ParseError("truncated directory entry")
-                offset, _delta, _type, name_size = struct.unpack_from("<HhHH", raw, pos)
-                pos += 8
-                if name_size + 1 > MAX_NAME or pos + name_size + 1 > len(raw):
+                raw, pos, offset = self.read_meta(pos, offset, 8)
+                remaining -= 8
+                entry_offset, _delta, _type, name_size = struct.unpack("<HhHH", raw)
+                if name_size + 1 > MAX_NAME or name_size + 1 > remaining:
                     raise ParseError("truncated or oversized directory entry name")
-                name = raw[pos:pos + name_size + 1].decode("utf-8", errors="replace")
-                pos += name_size + 1
-                result.append((name, (start << 16) | offset))
-        return result
+                raw, pos, offset = self.read_meta(pos, offset, name_size + 1)
+                remaining -= name_size + 1
+                yield raw.decode("utf-8", errors="replace"), (start << 16) | entry_offset
 
-    def _legacy_listing(self, raw: bytes) -> List[Tuple[str, int]]:
+    def _legacy_listing(self, pos: int, offset: int, remaining: int) -> Iterator[Tuple[str, int]]:
         layout = self.layout
         assert layout is not None
         header_size, *header_fields = layout["dir_header"]
         entry_size, *entry_fields = layout["dir_entry"]
-        result: List[Tuple[str, int]] = []
-        pos = 0
-        while pos + header_size <= len(raw):
-            header = _fields(raw[pos:pos + header_size], self.big, tuple(header_fields))
-            pos += header_size
+        header_layout, entry_layout = tuple(header_fields), tuple(entry_fields)
+        while remaining >= header_size:
+            raw, pos, offset = self.read_meta(pos, offset, header_size)
+            remaining -= header_size
+            header = _fields(raw, self.big, header_layout)
             count = header["count"] + 1
             if count > MAX_DIR_RUN:
                 raise ParseError(f"directory header claims {count} entries")
             for _ in range(count):
-                if pos + entry_size > len(raw):
+                if remaining < entry_size:
                     raise ParseError("truncated directory entry")
-                entry = _fields(raw[pos:pos + entry_size], self.big, tuple(entry_fields))
-                pos += entry_size
+                raw, pos, offset = self.read_meta(pos, offset, entry_size)
+                remaining -= entry_size
+                entry = _fields(raw, self.big, entry_layout)
                 name_size = entry["size"] + 1
-                if name_size > MAX_NAME or pos + name_size > len(raw):
+                if name_size > MAX_NAME or name_size > remaining:
                     raise ParseError("truncated or oversized directory entry name")
-                name = raw[pos:pos + name_size].decode("utf-8", errors="replace")
-                pos += name_size
-                result.append((name, (header["start_block"] << 16) | entry["offset"]))
-        return result
+                raw, pos, offset = self.read_meta(pos, offset, name_size)
+                remaining -= name_size
+                yield raw.decode("utf-8", errors="replace"), (header["start_block"] << 16) | entry["offset"]
 
     # -- file data ------------------------------------------------------------
 
-    def fragment(self, index: int) -> bytes:
-        cached = self._fragments.get(index)
-        if cached is not None:
-            return cached
+    def fragment(self, index: int) -> _Block:
         if index >= self.sb.fragments:
             raise ParseError(f"fragment {index} out of range ({self.sb.fragments} fragments)")
         if self.layout is not None:
@@ -496,23 +499,26 @@ class _Image:
         else:
             values = _fields(raw, self.big, tuple(entry_fields))
             start, size = values["start"], values["size"]
-        block = self._data_block(start, size, self.sb.block_size, f"fragment {index}")
-        self._fragments[index] = block
-        return block
+        if size & BLOCK_UNCOMPRESSED:  # a view of the image: nothing to cache
+            return self._data_block(start, size, self.sb.block_size, f"fragment {index}")
+        cached = self._fragments.get((start, size))
+        if cached is None:
+            cached = self._data_block(start, size, self.sb.block_size, f"fragment {index}")
+            self._fragments[(start, size)] = cached
+        return cached
 
-    def _data_block(self, start: int, word: int, expected_max: int, what: str) -> bytes:
+    def _data_block(self, start: int, word: int, expected_max: int, what: str) -> _Block:
         on_disk = word & ~BLOCK_UNCOMPRESSED
         if on_disk > self.sb.block_size or start > len(self.data) or on_disk > len(self.data) - start:
             raise ParseError(f"{what}: block at {start:#x} (+{on_disk:#x}) is invalid or outside the image")
-        blob = self.data[start:start + on_disk]
         if word & BLOCK_UNCOMPRESSED:
-            return blob
-        return self._decompress(blob, expected_max, what)
+            return self.view[start:start + on_disk]
+        return self._decompress(self.data[start:start + on_disk], expected_max, what)
 
     def file_data(self, node: _Inode, name: str) -> bytes:
         size = node.file_size
         block_size = self.sb.block_size
-        parts: List[bytes] = []
+        parts: List[_Block] = []
         pos = node.start_block
         produced = 0
         for number, word in enumerate(node.blocks):  # the list length was derived from the size
@@ -550,6 +556,14 @@ def _walk(image: _Image, sink: Collector) -> None:
             name, ref = next(children)
         except StopIteration:
             stack.pop()
+            continue
+        except LimitError:
+            raise
+        except ParseError as exc:  # a damaged listing (read lazily, so the entries before the damage are kept)
+            if depth == 0:
+                raise  # the root's: the image cannot be listed at all
+            stack.pop()
+            sink.fail(prefix, str(exc))
             continue
         processed += 1
         if not processed & 0xFFF:
