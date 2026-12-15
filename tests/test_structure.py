@@ -91,9 +91,10 @@ def test_gitattributes_forces_lf():
 
 def test_ci_runs_the_full_matrix_with_coverage():
     ci = _repo_text(".github", "workflows", "ci.yml")
-    for needle in ("ubuntu-latest", "windows-latest", "macos-latest", '"3.10"', '"3.11"', '"3.12"', '"3.13"',
+    for needle in ("ubuntu-latest", "windows-latest",'"3.10"', '"3.11"', '"3.12"', '"3.13"',
                    "fail-fast: false", "coverage run", "coverage report"):
         assert needle in ci, needle
+    assert "macos" not in ci
 
 
 def test_release_workflow_is_the_vector35_template():
