@@ -20,7 +20,7 @@ import binaryninja
 from binaryninja import BackgroundTaskThread, MessageBoxButtonSet, MessageBoxIcon, PluginCommand, Settings
 
 from . import bn_adapter as adapter
-from .core import outpaths, registry, report
+from .core import installers, outpaths, registry, report
 from .core.errors import Cancelled, LimitError, ParseError, PasswordRequired
 from .core.limits import DEFAULT_MAX_DECOMP, Budget, cancellation, shared_budget
 from .core.model import Entry
@@ -256,10 +256,22 @@ def _choose_format(found: Sequence[registry.Format], source: str) -> Optional[re
     return found[int(index)]
 
 
-def _no_format_message(config: Config) -> str:
-    """Why nothing was detected, pointing at the scan for containers embedded in the file."""
+def _installer_note(data: Optional[bytes]) -> str:
+    """``". It looks like an NSIS installer, ..."`` for a recognised installer stub this plugin does not unpack."""
+    kind = installers.identify(data) if data is not None else None
+    if kind is None:
+        return ""
+    return f". It looks like {kind}, a format Container Pack recognises by its signature but does not unpack"
+
+
+def _no_format_message(config: Config, data: Optional[bytes] = None) -> str:
+    """Why nothing was detected, pointing at the scan for containers embedded in the file.
+
+    When *data* is a Windows installer stub of a type this plugin does not
+    unpack (NSIS, Inno Setup, WiX Burn), the message names it at the end.
+    """
     return (registry.no_format_message(config.formats) + f". If a container is embedded in this file (a "
-            f"self-extracting archive, a firmware image), run {_SCAN_COMMAND} to find it")
+            f"self-extracting archive, a firmware image), run {_SCAN_COMMAND} to find it" + _installer_note(data))
 
 
 def _analyze(bv: Any, task: ContainerTask, base: int = 0,
@@ -279,14 +291,16 @@ def _analyze(bv: Any, task: ContainerTask, base: int = 0,
     task.progress = f"Container Pack: reading {source}..."
     if data is None:
         data = adapter.read_file_bytes(bv, config.max_input)
+    # the embedded container is cut out once here and reused for detection, parsing and the password retry
     view = data[base:] if base else data
+    data = None  # nothing below needs the whole file again
     found = registry.detect(view, config.formats)
     fmt = _choose_format(found, source)
     if fmt is None:
-        raise ParseError(_no_format_message(config))
+        raise ParseError(_no_format_message(config, view))
     task.progress = f"Container Pack: parsing {source} ({fmt.title})..."
-    analysis = _with_also(adapter.analyze_view(bv, config.max_input, config.max_decomp, config.formats, data=data,
-                                               fmt=fmt, tolerant=True, base=base), found, fmt)
+    analysis = _with_also(adapter.analyze_view(bv, config.max_input, config.max_decomp, config.formats, data=view,
+                                               fmt=fmt, tolerant=True, base=base, sliced=True), found, fmt)
     if analysis.needs_password and fmt.accepts_password:
         what = ", including its list of entries" if analysis.password_required else ""
         password = _text(binaryninja.get_text_line_input(
@@ -294,8 +308,8 @@ def _analyze(bv: Any, task: ContainerTask, base: int = 0,
         if password:
             task.progress = f"Container Pack: decrypting {source}..."
             analysis = _with_also(adapter.analyze_view(
-                bv, config.max_input, config.max_decomp, config.formats, data=data, fmt=fmt, password=password,
-                tolerant=True, base=base), found, fmt)
+                bv, config.max_input, config.max_decomp, config.formats, data=view, fmt=fmt, password=password,
+                tolerant=True, base=base, sliced=True), found, fmt)
             if analysis.needs_password:
                 binaryninja.log_warn(f"Container Pack: the password did not decrypt {source}")
     return source, analysis
@@ -348,6 +362,10 @@ def _identify_work(bv: Any, task: ContainerTask, base: int = 0, data: Optional[b
     task.progress = f"Container Pack: preparing the report for {source}..."
     adapter.show_report(bv, source, analysis, _hint(analysis, config), _nested_titles(analysis, config))
     where = f" at offset {base:#x}" if base else ""
+    if len(analysis.entries) > report.MAX_ROWS:
+        binaryninja.log_warn(f"Container Pack: the report of {source}{where} lists only the first "
+                             f"{report.MAX_ROWS} of {len(analysis.entries)} entries; Extract All Entries writes "
+                             f"every readable entry and its manifest lists every entry")
     if analysis.problem:
         binaryninja.log_warn(f"Container Pack: {source}{where} detected as {analysis.format.title}; "
                              f"its entries could not be listed: {analysis.problem}")
@@ -665,7 +683,7 @@ def cmd_scan(bv: Any) -> ContainerTask:
         hits = registry.scan(data, config.formats)
         if not hits:
             _tell("Scan for embedded containers", f"No embedded container was found in {source} (searched for: "
-                  + ", ".join(registry.get(name).title for name in config.formats) + ")")
+                  + ", ".join(registry.get(name).title for name in config.formats) + ")" + _installer_note(data))
             return
         labels = [f"{hit.offset:#x}: {hit.format.title}" for hit in hits]
         if getattr(hits, "truncated", False):

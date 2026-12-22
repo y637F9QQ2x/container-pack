@@ -691,3 +691,12 @@ def test_directory_extent_covering_the_image_is_not_held_as_a_list():
         tracemalloc.stop()
     assert not any(entry.ok for entry in entries)
     assert peak < 4 << 20  # about 12 MiB of record objects for this 2 MiB directory before
+
+
+def test_exhausted_session_search_is_reported():
+    data = _primary_descriptor(1, 2048) * 2048  # every sector a rejected candidate: the search budget runs out
+    (session,) = iso._sessions(data)
+    assert len(session.problems) == 1
+    assert session.problems[0].startswith("the search for later sessions stopped at its limit")
+    single = b.iso_image({"a.txt": b"a"})
+    assert iso._sessions(single)[0].problems == []

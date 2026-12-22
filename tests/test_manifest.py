@@ -232,3 +232,17 @@ def test_no_personal_paths_in_shipped_text():
             with open(path, encoding="utf-8") as handle:
                 text = handle.read()
             assert not pattern.search(text), os.path.relpath(path, ROOT)
+
+
+def test_install_instructions_are_the_suite_text(manifest):
+    expected = "Install via the Extension Manager (Plugins > Manage Extensions)."
+    assert manifest["installinstructions"] == {"Darwin": expected, "Linux": expected, "Windows": expected}
+
+
+def test_longdescription_agrees_with_the_readme_limitations(manifest):
+    long = " ".join(manifest["longdescription"].split())
+    readme = " ".join(_read("README.md").split("## Limitations", 1)[1].split("\n## ", 1)[0].split())
+    for method in ("Quantum", "PPMd", "ARM64", "RISC-V", "LZO-RLE", "MSI"):
+        assert method in long and method in readme, method
+    assert "informal reverse-engineering notes" in long and "informal reverse-engineering notes" in readme
+    assert "only reference source code defines them" not in long

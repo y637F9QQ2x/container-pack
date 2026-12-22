@@ -134,12 +134,19 @@ def analyze_view(
     password: Optional[str] = None,
     tolerant: bool = False,
     base: int = 0,
+    sliced: bool = False,
 ) -> registry.Analysis:
-    """Detect and extract the container formed by the file behind *bv* (or *data*, embedded at *base*)."""
+    """Detect and extract the container formed by the file behind *bv* (or *data*, embedded at *base*).
+
+    With *sliced*, *data* already starts at *base* (the caller cut the
+    embedded container out once), so it is not copied again; *base* still
+    shifts the reported file offsets.
+    """
     if data is None:
         data = read_file_bytes(bv, max_input)
-    return registry.analyze(data[base:] if base else data, fmt, max_decomp, enabled, password=password,
-                            tolerant=tolerant, base=base)
+        sliced = False
+    view = data if sliced or not base else data[base:]
+    return registry.analyze(view, fmt, max_decomp, enabled, password=password, tolerant=tolerant, base=base)
 
 
 def offset_to_address(bv: "binaryninja.BinaryView", offset: int) -> Optional[int]:

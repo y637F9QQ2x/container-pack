@@ -26,10 +26,13 @@ under "Also matches". Every command asks for the password of an encrypted 7-Zip
 archive, also when its header (the list of entries, `-mhe=on`) is encrypted. When no
 format is detected, the message points at Scan for Embedded Containers, which finds
 a container behind a stub (a self-extracting archive) or inside a firmware image.
+When the file is an NSIS installer, an Inno Setup installer or a WiX Burn bundle,
+that message (and the one of a scan that finds nothing) also names the installer
+type; these are recognised by their signatures only and are not unpacked.
 
 | Command | What it does |
 |---|---|
-| **Plugins > Container Pack > Identify Container** | Shows a report: format, header details, and every entry with size, file offset (when stored uncompressed and contiguously), modification time, SHA-256 and notes. Entries that are containers themselves are pointed out. Nothing is written to disk. If the entries cannot be listed (a limit, a missing password, corrupt data), the report still shows the format and header and says why. A small summary is kept in the database metadata (see below); it does not mark the database as modified. |
+| **Plugins > Container Pack > Identify Container** | Shows a report: format, header details, and every entry with size, file offset (when stored uncompressed and contiguously), modification time, SHA-256 and notes. The report lists at most 2000 entries: for a larger container it says how many are not shown (and the log warns), and the manifest of Extract All Entries lists every entry. Entries that are containers themselves are pointed out. Nothing is written to disk. If the entries cannot be listed (a limit, a missing password, corrupt data), the report still shows the format and header and says why. A small summary is kept in the database metadata (see below); it does not mark the database as modified. |
 | **Plugins > Container Pack > Extract All Entries...** | Parses the file first, then asks for a folder (the input file's folder is suggested) and writes every readable entry into a new subfolder `<file name>.extracted` (or `-2`, `-3`, ... if that exists). Empty directories and modification times are recreated where the format records them; on Linux and macOS, executable bits are recreated too, but only when the Restore executable bits setting is on (it is off by default, because containers are untrusted input). `_container_pack_manifest.json` in that folder lists, for every entry, the original name, the path written, size, file offset, SHA-256 and status. If entries are themselves containers (a CAB inside an MSI, for example) you are offered to unpack them too, into `<entry>.extracted` folders, three levels at most. The outer container and all nested ones share one extraction limit: a nested container that would exceed what is left of it (or cannot be parsed) stays packed, is named in the log, and the others are still unpacked. The completion message counts the outer entries and the nested ones separately. Existing files are never overwritten, and no folder is created when nothing is readable. |
 | **Plugins > Container Pack > Extract One Entry...** | Lists the readable entries as `#N name (size)`, numbered as in the report, then saves the chosen one to a file you pick. Archives with more than 300 entries first ask for an entry number (`#12`) or part of a path; when that text still matches more than 300 entries you are asked to narrow it down (typing the same text again lists the first 300, and the list says how many are not shown). |
 | **Plugins > Container Pack > Open Entry in New Tab...** | Like Extract One, but writes the entry to a temporary file and opens it in a new tab, e.g. a boot image kernel or an MSI's embedded CAB (which you can then identify in turn). For UF2 images the Open with Options dialog appears so you can set the image base address shown in the entry notes. |
@@ -105,7 +108,8 @@ cancelled, so a long extraction stops soon after you cancel it.
   the packed stream names of Windows Installer (MSI) databases are shown as
   stored, in the CJK range, instead of being decoded. 7-Zip, for example, decodes
   Quantum, PPMd, ARM64, RISC-V and MSI stream names.
-* **Not supported:** multi-volume 7-Zip archives and the external codecs of 7-Zip
+* **Not supported:** NSIS and Inno Setup installers and WiX Burn bundles (named in
+  the message when nothing is detected, not unpacked); multi-volume 7-Zip archives and the external codecs of 7-Zip
   forks (ZSTD, Brotli, LZ4); SquashFS 1.x; UDF sparable-partition remapping and the
   VAT of UDF 1.50; decompiling PyInstaller bytecode.
 * **Memory:** the whole input file and every decoded entry are held in memory, so a
@@ -119,7 +123,10 @@ cancelled, so a long extraction stops soon after you cancel it.
   MD5 ranges that cover an image again and again are counted, not all hashed;
   compound-file streams that share one long sector chain fail once the chains add up
   to more than the file can hold; for an encrypted PYZ archive at most 64 `--key`
-  candidates are tried, and the search stops after 8 entries no candidate decrypts.
+  candidates are tried, and the search stops after 8 entries no candidate decrypts;
+  El Torito boot catalogs are read up to 64 entries within their sector, and the
+  search for later sessions of a multi-session disc is bounded (the report says
+  "at least" or adds a warning when either stops early).
 
 ## Settings
 

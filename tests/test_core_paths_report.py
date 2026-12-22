@@ -531,3 +531,15 @@ def test_plan_memory_grows_with_the_name_text_only():
         tracemalloc.stop()
     assert planned == names_
     assert peak < 6 * text  # every full directory prefix was stored (about 20 times the text) before
+
+
+def test_a_cut_report_says_how_many_of_how_many_and_where_the_rest_is():
+    entries = [Entry(f"e{i}", b"") for i in range(5)]
+    markdown, plaintext = report.render("x", _analysis(entries), max_rows=2)
+    note = report.row_cap_note(5, 2)
+    assert note.startswith("Showing the first 2 of 5 entries") and "manifest lists every entry" in note
+    assert note in markdown and note in plaintext
+    # the existing line stays as it was, the note follows it
+    lines = plaintext.splitlines()
+    assert lines[lines.index("... 3 more entries not shown.") + 1] == note
+    assert "Showing the first" not in report.render("x", _analysis(entries), max_rows=5)[0]

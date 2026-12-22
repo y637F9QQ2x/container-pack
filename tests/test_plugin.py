@@ -763,3 +763,63 @@ def test_unpacking_nested_containers_keeps_the_directory_times(plugin_env, tmp_p
     pack = tmp_path / "o.extracted" / "pack"
     assert (pack / "inner.cab.extracted" / "x.txt").read_bytes() == b"x"
     assert os.path.getmtime(pack) == 1500000000 and result.directories == 1 and nested.containers == 1
+
+
+# -- reviewed improvements: one copy of an embedded container, report row cap, installer names -------------
+
+
+def test_an_embedded_container_is_cut_out_once_and_reused_for_the_password_retry(plugin_env, monkeypatch):
+    payload = v.load("7z_aes.7z")
+    firmware = b"\x00" * 0x100 + payload
+    detected, analyzed = [], []
+    real_detect, real_analyze = registry.detect, registry.analyze
+    monkeypatch.setattr(registry, "detect", lambda data, *a, **k: detected.append(data) or real_detect(data, *a, **k))
+    monkeypatch.setattr(registry, "analyze",
+                        lambda data, *a, **k: analyzed.append(data) or real_analyze(data, *a, **k))
+    view = _view(firmware, "/fw/blob.bin")
+    bn.queue_response("choice", 0)  # the 7-Zip archive at 0x100
+    bn.queue_response("choice", 0)  # show its report
+    bn.queue_response("text_line", "Secret")
+    plugin_env.cmd_scan(view)
+    markdown = view.reports[0][1]
+    assert "**Embedded at file offset:** 0x100" in markdown and "hello.txt" in markdown
+    assert "not readable" not in markdown
+    assert len(analyzed) == 2  # the first pass and the retry with the password
+    (tail,) = [data for data in detected if data == payload]  # later calls look at the entries (nesting)
+    assert all(data is tail for data in analyzed)
+
+
+def test_a_report_cut_at_the_row_limit_warns_and_says_where_every_entry_is(plugin_env, monkeypatch):
+    from container_pack.core import report
+
+    monkeypatch.setattr(report, "MAX_ROWS", 1)
+    monkeypatch.setattr(report.render, "__defaults__", (1,))
+    view = _view(CAB)
+    plugin_env.cmd_identify(view)
+    plain = view.reports[0][2]
+    assert "... 1 more entries not shown." in plain and report.row_cap_note(2, 1) in plain
+    warnings = [text for level, text in bn.LOG if level == "warn"]
+    assert warnings == ["Container Pack: the report of sample.bin lists only the first 1 of 2 entries; Extract All "
+                        "Entries writes every readable entry and its manifest lists every entry"]
+    bn.LOG.clear()
+    monkeypatch.setattr(report, "MAX_ROWS", 2000)
+    monkeypatch.setattr(report.render, "__defaults__", (2000,))
+    plugin_env.cmd_identify(_view(CAB))
+    assert not [text for level, text in bn.LOG if level == "warn"]
+
+
+def test_unsupported_installers_are_named_when_nothing_is_detected(plugin_env):
+    import test_core_installers as installers_test
+
+    task = plugin_env.cmd_identify(_view(installers_test.NSIS, "/dl/setup.exe"))
+    assert task.failure.startswith("no supported container format detected (tried: UF2")
+    assert "run Container Pack > Scan for Embedded Containers to find it. It looks like an NSIS installer, a " \
+           "format Container Pack recognises by its signature but does not unpack" in task.failure
+    plugin_env.cmd_scan(_view(installers_test.WIX, "/dl/bundle.exe"))
+    message = bn.MESSAGES[-1][1]
+    assert message.startswith("No embedded container was found in bundle.exe (searched for: UF2")
+    assert message.endswith(". It looks like a WiX Burn bundle, a format Container Pack recognises by its "
+                            "signature but does not unpack")
+    # an executable without such markers keeps the message exactly as before
+    task = plugin_env.cmd_identify(_view(installers_test.pe_image(), "/dl/plain.exe"))
+    assert task.failure.endswith("run Container Pack > Scan for Embedded Containers to find it")

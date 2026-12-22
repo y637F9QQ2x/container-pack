@@ -593,3 +593,22 @@ def test_directory_creation_polls_progress(tmp_path):
                                    progress=lambda done, total: polled.append((done, total)) or False)
     assert polled == [(0, 0)] and result.cancelled
     assert result.directories == 255  # all 1,000 folders were created without a single poll before
+
+
+def test_analyze_view_with_an_already_sliced_container(monkeypatch):
+    payload = b.cab_image([(0, [("a.txt", b"hello")])])
+    data = b"\x00" * 100 + payload
+    view = _raw(data)
+    expected = adapter.analyze_view(view, 1 << 20, 1 << 20, base=100)
+    seen = []
+    real = adapter.registry.analyze
+    monkeypatch.setattr(adapter.registry, "analyze", lambda d, *a, **k: seen.append(d) or real(d, *a, **k))
+    tail = data[100:]
+    analysis = adapter.analyze_view(view, 1 << 20, 1 << 20, data=tail, base=100, sliced=True)
+    assert seen[-1] is tail  # not copied a second time
+    assert [(e.name, e.offset) for e in analysis.entries] == [(e.name, e.offset) for e in expected.entries]
+    assert analysis.base == 100
+    # without data the file is read and sliced as before, whatever *sliced* says
+    analysis = adapter.analyze_view(view, 1 << 20, 1 << 20, base=100, sliced=True)
+    assert seen[-1] == payload and [(e.name, e.offset) for e in analysis.entries] == \
+        [(e.name, e.offset) for e in expected.entries]

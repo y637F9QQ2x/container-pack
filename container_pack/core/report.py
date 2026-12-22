@@ -12,8 +12,8 @@ from .model import Entry
 from .names import printable, with_article
 from .registry import Analysis
 
-__all__ = ["MAX_ROWS", "md_escape", "render", "summary", "describe_entry", "human_size", "size_cell",
-           "modified_text"]
+__all__ = ["MAX_ROWS", "md_escape", "render", "row_cap_note", "summary", "describe_entry", "human_size",
+           "size_cell", "modified_text"]
 
 #: Rows shown in a report before the remainder is summarised.
 MAX_ROWS = 2000
@@ -85,6 +85,12 @@ def _headline(analysis: Analysis) -> str:
     return text + f", {size_text(analysis.total_size)} in readable entries"
 
 
+def row_cap_note(count: int, max_rows: int = MAX_ROWS) -> str:
+    """What a report cut at *max_rows* of *count* entries says about the rest, and where to find all of them."""
+    return (f"Showing the first {max_rows} of {count} entries (the report lists at most {max_rows}); "
+            f"Extract All Entries writes every readable entry, and its manifest lists every entry.")
+
+
 def render(source: str, analysis: Analysis, max_rows: int = MAX_ROWS, *, hint: str = "",
            nested: Optional[Mapping[int, str]] = None) -> Tuple[str, str]:
     """``(markdown, plaintext)`` describing *analysis* of the file called *source*.
@@ -153,8 +159,8 @@ def render(source: str, analysis: Analysis, max_rows: int = MAX_ROWS, *, hint: s
                     + f"{digest or '-':64}  {printable(entry.name)}  [{printable(status)}]")
     if len(entries) > max_rows:
         hidden = len(entries) - max_rows
-        md += ["", f"... {hidden} more entries not shown."]
-        text += ["", f"... {hidden} more entries not shown."]
+        md += ["", f"... {hidden} more entries not shown.", "", row_cap_note(len(entries), max_rows)]
+        text += ["", f"... {hidden} more entries not shown.", row_cap_note(len(entries), max_rows)]
     return "\n".join(md) + "\n", "\n".join(text) + "\n"
 
 

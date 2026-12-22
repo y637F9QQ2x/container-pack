@@ -725,3 +725,68 @@ def test_udf_listing_polls_for_cancellation():
     with cancellation(lambda: calls.append(1) is not None):
         assert reader.listing(node) == []
     assert len(calls) >= 4  # once per 4096 identifiers
+
+
+# -- caps are reported, never silent (El Torito catalog, session search) ----------------------------------
+
+
+def _validation(platform=0):
+    validation = bytearray(struct.pack("<BBH24sHBB", 1, platform, 0, b"CPTEST", 0, 0x55, 0xAA))
+    struct.pack_into("<H", validation, 28, (-sum(struct.unpack("<16H", validation))) & 0xFFFF)
+    return bytes(validation)
+
+
+def _boot_entry(rba=20, count=4):
+    return struct.pack("<BBHBBHI20s", 0x88, 0, 0, 0, 0, count, rba, b"")
+
+
+def test_boot_catalog_within_its_caps_is_not_cut():
+    data, _boot_sector = _catalog_image([(0, 4, 0, None), (0, 4, 0xEF, 0x90), (0, 4, 0x02, 0x91)])
+    assert dict(iso.info(data))["El Torito boot images"] == "3"
+    catalog = (_validation() + _boot_entry() + struct.pack("<BBH28s", 0x91, 0xEF, 2, b"") + _boot_entry() * 2)
+    entries, cut = iso._boot_catalog(catalog.ljust(2048, b"\x00"), 0)
+    assert len(entries) == 3 and not cut and iso.boot_entries(catalog.ljust(2048, b"\x00"), 0) == entries
+
+
+def test_boot_catalog_declaring_more_than_its_sector_holds_is_reported():
+    data, boot_sector = _catalog_image([(0, 4, 0, None), (0, 4, 0xEF, 0x91)])
+    patched = bytearray(data)
+    header = (boot_sector - 1) * 2048 + 64
+    assert patched[header] == 0x91
+    struct.pack_into("<H", patched, header + 2, 500)  # 500 entries cannot fit in one 2048-byte sector
+    row = dict(iso.info(bytes(patched)))["El Torito boot images"]
+    count = len(iso.boot_entries(bytes(patched), boot_sector - 1))
+    assert row.startswith(f"at least {count} (") and f"only the first {count} were read" in row
+    # a 0x90 header announces another section, but the sector ends exactly after this one
+    section = struct.pack("<BBH28s", 0x90, 0, 30, b"") + _boot_entry() * 30
+    catalog = _validation() + _boot_entry() + section * 2
+    assert len(catalog) == 2048
+    entries, cut = iso._boot_catalog(catalog, 0)
+    assert len(entries) == 61 and cut
+    # the same layout ending with 0x91 is complete
+    last = struct.pack("<BBH28s", 0x91, 0, 30, b"") + _boot_entry() * 30
+    entries, cut = iso._boot_catalog(_validation() + _boot_entry() + section + last, 0)
+    assert len(entries) == 61 and not cut
+
+
+def test_boot_catalog_entry_cap_is_reported(monkeypatch):
+    data, _boot_sector = _catalog_image([(0, 4, 0, None), (0, 4, 0xEF, 0x90), (0, 4, 0x02, 0x91)])
+    monkeypatch.setattr(iso, "MAX_BOOT_ENTRIES", 2)
+    row = dict(iso.info(data))["El Torito boot images"]
+    assert row.startswith("at least 2 (") and "limit of 2" in row
+    monkeypatch.setattr(iso, "MAX_BOOT_ENTRIES", 1)  # the cap is reached before the first section header
+    assert dict(iso.info(data))["El Torito boot images"].startswith("at least 1 (")
+
+
+def test_session_cap_is_reported(monkeypatch):
+    disc = v.load("multisession.iso")
+    sessions = iso._sessions(disc)
+    assert len(sessions) > 1 and not any(s.problems for s in sessions)
+    assert not [value for key, value in iso.info(disc) if key == "Warning" and "session" in value]
+    monkeypatch.setattr(iso, "MAX_SESSIONS", 1)
+    (only,) = iso._sessions(disc)
+    assert only.problems == [f"at least 1 sessions; only the first 1 were read; the session at sector "
+                             f"{only.sector} is shown"]
+    assert any(key == "Warning" and value.startswith("at least 1 sessions") for key, value in iso.info(disc))
+    # at the cap with nothing left to examine: no note
+    assert iso._sessions(b.iso_image({"a.txt": b"a"}))[0].problems == []

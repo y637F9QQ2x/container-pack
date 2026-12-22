@@ -226,7 +226,15 @@ def _sessions(data: bytes) -> List[_Session]:
     # descriptors all rejected candidates may examine: an image of nothing but primary descriptors would
     # otherwise cost (sectors x MAX_DESCRIPTORS)
     rejected_room = 4 * MAX_DESCRIPTORS * MAX_SESSIONS
-    while len(sessions) < MAX_SESSIONS and rejected_room > 0:
+    while True:
+        if len(sessions) >= MAX_SESSIONS or rejected_room <= 0:
+            if find(data, marker, position) >= 0:  # a candidate is left unexamined: say so, never silently
+                if len(sessions) >= MAX_SESSIONS:
+                    stop = f"at least {MAX_SESSIONS} sessions; only the first {MAX_SESSIONS} were read"
+                else:
+                    stop = "the search for later sessions stopped at its limit on rejected candidates"
+                sessions[-1].problems.append(stop + f"; the session at sector {sessions[-1].sector} is shown")
+            break
         hit = find(data, marker, position)  # windowed: no single search over the whole image
         if hit < 0:
             break
@@ -808,6 +816,16 @@ def _walk(data: bytes, volume: Volume, rock_ridge: bool, skip: int, sink: Collec
 
 def boot_entries(data: bytes, catalog: int) -> List[Tuple[int, int, int, int, int, bool]]:
     """``(platform, media type, load RBA, sector count, system type, bootable)`` of every catalog entry."""
+    return _boot_catalog(data, catalog)[0]
+
+
+def _boot_catalog(data: bytes, catalog: int) -> Tuple[List[Tuple[int, int, int, int, int, bool]], bool]:
+    """``(entries, cut)``: the catalog entries read, and whether the catalog declares more than were read.
+
+    Reading stops at :data:`MAX_BOOT_ENTRIES` entries and at the end of the
+    catalog sector; *cut* is true when either stop left declared entries (or
+    a section announced to follow) unread.
+    """
     start = catalog * SECTOR
     raw = data[start:start + SECTOR]
     if len(raw) < 64:
@@ -827,23 +845,33 @@ def boot_entries(data: bytes, catalog: int) -> List[Tuple[int, int, int, int, in
 
     entry_at(32, platform)
     pos = 64
-    while pos + 32 <= len(raw) and len(entries) < MAX_BOOT_ENTRIES:
+    cut = False
+    announced = False  # a 0x90 section header said that another section follows
+    while True:
+        if pos + 32 > len(raw):
+            cut = announced  # the sector ended where an announced section header should be
+            break
         header = raw[pos]
         if header not in (0x90, 0x91):
+            break
+        if len(entries) >= MAX_BOOT_ENTRIES:
+            cut = True
             break
         section_platform = raw[pos + 1]
         count = _U16.unpack_from(raw, pos + 2)[0]
         pos += 32
         for _ in range(count):
             if pos + 32 > len(raw) or len(entries) >= MAX_BOOT_ENTRIES:
+                cut = True
                 break
             entry_at(pos, section_platform)
             pos += 32
             while pos + 32 <= len(raw) and raw[pos] == 0x44:  # section entry extensions
                 pos += 32
-        if header == 0x91:
+        if cut or header == 0x91:
             break
-    return entries
+        announced = True
+    return entries, cut
 
 
 def _boot_size(data: bytes, media: int, rba: int, count: int, extents: Dict[int, int]) -> Tuple[int, str]:
@@ -1015,8 +1043,11 @@ def info(data: bytes) -> List[Tuple[str, str]]:
             rows.append(("Sessions", f"{len(layout.sessions)} (the last, at sector {session.sector}, is shown)"))
         if session.boot_catalog is not None:
             try:
-                count = len(boot_entries(view, session.boot_catalog))
-                rows.append(("El Torito boot images", str(count)))
+                catalog, cut = _boot_catalog(view, session.boot_catalog)
+                count = len(catalog)
+                rows.append(("El Torito boot images", str(count) if not cut else
+                             f"at least {count} (the boot catalog declares more entries than it holds or than "
+                             f"the limit of {MAX_BOOT_ENTRIES}; only the first {count} were read)"))
             except ParseError as exc:
                 rows.append(("El Torito", f"unreadable boot catalog: {exc}"))
     if layout.udf is not None:
