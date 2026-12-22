@@ -186,6 +186,61 @@ def test_udf_limits_and_corrupt_entries():
     assert entries and all(e.error for e in entries) and "file identifier" in entries[0].error
 
 
+def _root_fid_offsets(data, volume):
+    reader = udf._Reader(data, volume, Budget(1 << 30))
+    root = reader.node(*volume.root)
+    raw, pos, offsets = root.embedded, 0, []
+    while pos + 38 <= len(raw):
+        offsets.append(root.embedded_at + pos)
+        pos += (38 + struct.unpack_from("<H", raw, pos + 36)[0] + raw[pos + 19] + 3) & ~3
+    return offsets
+
+
+def test_udf_damaged_identifier_keeps_the_entries_before_it():
+    data = v.load("udf_only_0x0201.img")
+    volume = udf.parse(data)
+    offsets = _root_fid_offsets(data, volume)  # the parent, hello.txt, empty.dat, sub, emptydir, d1, ...
+    broken = bytearray(data)
+    broken[offsets[5] + 4] ^= 0xFF  # d1's identifier loses its tag checksum
+    entries = {e.name: e for e in iso.extract(bytes(broken))}
+    assert entries["/"].error.startswith("UDF: bad file identifier descriptor in directory at")
+    assert entries["hello.txt"].ok and entries["empty.dat"].ok  # every entry was lost before
+    assert entries["sub/random.bin"].ok and entries["sub/deeper/text.txt"].ok
+    assert not any(name.startswith("d1/") for name in entries)
+    reader = udf._Reader(bytes(broken), volume, Budget(1 << 30))
+    root = reader.node(*volume.root)
+    children, problem = reader.partial_listing(root)
+    assert [name for name, *_rest in children] == ["hello.txt", "empty.dat", "sub", "emptydir"] and problem
+    with pytest.raises(ParseError, match="bad file identifier"):
+        reader.listing(root)
+    overrun = bytearray(data)
+    overrun[offsets[5] + 19] = 0xFF  # d1's name runs past the directory (the tag checksum skips byte 19)
+    reader = udf._Reader(bytes(overrun), volume, Budget(1 << 30))
+    children, problem = reader.partial_listing(reader.node(*volume.root))
+    assert len(children) == 4 and problem == "UDF: file identifier runs past the directory"
+
+
+def test_udf_file_shorter_than_its_extents_is_noted(monkeypatch):
+    data = v.load("udf_only_0x0201.img")
+    original = next(e for e in iso.extract(data) if e.name == "hello.txt")
+    real = udf._Reader.node
+
+    def short_extents(self, ref, block):
+        node = real(self, ref, block)
+        if node.file_type == udf.FT_FILE and node.size == 13 and node.embedded is not None:
+            # the recorded extents cover 5 of the 13 bytes (a lost continuation, say)
+            return udf._Node(node.file_type, node.size, [(node.embedded_at, 5, 0)], None, node.mtime, node.mode,
+                             node.location)
+        return node
+
+    monkeypatch.setattr(udf._Reader, "node", short_extents)
+    hello = next(e for e in iso.extract(data) if e.name == "hello.txt")
+    assert hello.data == original.data[:5] + bytes(8)
+    assert hello.note == "allocation extents cover only 5 of 13 bytes; tail zero-filled"
+    sparse = udf._Node(udf.FT_FILE, 10, [(-1, 10, 1)], None, None, 0o644, 0)  # unrecorded: genuinely sparse
+    assert udf._Reader(data, udf.parse(data), Budget(1 << 20)).uncovered(sparse) == 0
+
+
 # -- El Torito -----------------------------------------------------------------------------
 
 
@@ -204,6 +259,34 @@ def test_el_torito_floppy_emulation():
     entries = {e.name: e for e in iso.extract(data)}
     floppy = entries["[BOOT]/1-BIOS-Floppy1.44M.img"]
     assert len(floppy.data) == 1474560 and floppy.data == entries["boot/floppy.img"].data
+
+
+def test_el_torito_size_comes_from_the_iso_file_when_udf_is_used(monkeypatch):
+    stub = v.load("udf_stub_bridge_260.iso")  # UDF is chosen; its ISO 9660 tree holds README.TXT only
+    count = 0  # a no-emulation entry with sector count 0: the size must come from the file (121 bytes)
+    readme = next(e for e in iso.extract(stub) if e.name == "README.TXT")
+    rba = readme.offset // 2048
+    validation = bytearray(struct.pack("<BBH24sHBB", 1, 0xEF, 0, b"CPTEST", 0, 0x55, 0xAA))
+    struct.pack_into("<H", validation, 28, (-sum(struct.unpack("<16H", validation))) & 0xFFFF)
+    catalog = bytes(validation) + struct.pack("<BBHBBHI20s", 0x88, 0, 0, 0, 0, count, rba, b"")
+    catalog_sector = len(stub) // 2048
+    data = stub + catalog + bytes(2048 - len(catalog))
+    real = iso._sessions
+
+    def with_catalog(view):
+        sessions = real(view)
+        sessions[-1].boot_catalog = catalog_sector
+        return sessions
+
+    monkeypatch.setattr(iso, "_sessions", with_catalog)
+    assert dict(iso.info(data))["Hierarchy used"].startswith("UDF")
+    (boot,) = [e for e in iso.extract(data) if e.name.startswith("[BOOT]")]
+    assert boot.data == readme.data and "size taken from the file" in boot.note
+    # the dry walk (it counts files without reading them) still learns every file's extent
+    session = with_catalog(data)[-1]
+    choice = iso._choose(data, session)
+    walker = iso._walk(data, choice[0], choice[1], choice[2], Collector(Budget(1 << 30, standalone=True)), dry=True)
+    assert walker.extents == {rba: len(readme.data)}
 
 
 def _catalog_image(entries, validation_ok=True, hard_disk_mbr=None):
@@ -421,6 +504,9 @@ class _SharedListingReader:
         if node.location == 0:
             return [(f"d{i:05d}", udf.FID_DIRECTORY, 0, i + 1) for i in range(self.COUNT)]
         return [(f"r{i:05d}", udf.FID_DIRECTORY, 0, 0) for i in range(self.COUNT)]
+
+    def partial_listing(self, node):
+        return self.listing(node), ""
 
 
 def _shared_listing_volume():

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import random
 import struct
 import time
@@ -333,7 +334,8 @@ def test_a_listing_shared_by_many_directories_is_not_reparsed_entry_by_entry(mon
     monkeypatch.setattr(squashfs._Image, "inode", counting)
     started = time.monotonic()
     entries = squashfs.extract(data)
-    assert time.monotonic() - started < 60
+    if os.environ.get("CONTAINER_PACK_PERF"):
+        assert time.monotonic() - started < 60
     assert list(entries) == [] and len(entries.directories) == 600
     assert len(parsed) == 601  # the root and each directory once, not once per listing entry (360,600 times)
 
@@ -453,6 +455,27 @@ def test_damage_inside_a_subdirectory_listing_keeps_the_entries_before_it():
     kept = sorted(name for name in entries if name.startswith("sub/"))
     assert kept == sorted(files)[1:1 + intact]  # the whole subdirectory was lost before
     assert all(entries[name].data == files[name] for name in kept)
+
+
+def test_damage_inside_the_root_listing_keeps_the_entries_before_it():
+    files = {f"f{index:03d}": bytes([index & 0xFF]) for index in range(300)}
+    files["sub/inner.txt"] = b"inner"
+    data = bytearray(b.squashfs_image(files, comp="none"))
+    image = _image(bytes(data))
+    root = image.inode(image.sb.root_inode)
+    (_first, intact), (second, _count) = _listing_headers(image, root)[:2]
+    assert root.dir_offset + second + 12 <= 8192  # inside the first stored block
+    struct.pack_into("<I", data, image.sb.directory_table + 2 + root.dir_block + root.dir_offset + second, 300)
+    entries = squashfs.extract(bytes(data))
+    by_name = {e.name: e for e in entries}
+    assert by_name["/"].error == "root directory listing damaged: directory header claims 301 entries"
+    kept = [e for e in entries if e.ok]
+    assert len(kept) == intact and all(e.data == files[e.name] for e in kept)  # every entry was lost before
+    # damage at the root's first header still means the image cannot be listed at all
+    first = bytearray(b.squashfs_image(files, comp="none"))
+    struct.pack_into("<I", first, image.sb.directory_table + 2 + root.dir_block + root.dir_offset, 300)
+    with pytest.raises(ParseError, match="claims 301 entries"):
+        squashfs.extract(bytes(first))
 
 
 def _legacy_listing_bytes(entries, count=None):

@@ -560,6 +560,8 @@ class _Walker:
     def _file(self, name: str, parts: List[_Record], mode: Optional[int] = None) -> None:
         if self.dry:
             self.files += 1
+            # El Torito sizes only: _add_boot_images bounds-checks the size before reading anything
+            self.extents.setdefault(parts[0].extent, sum(part.size for part in parts))
             return
         try:
             shapes = [self._shape(part) for part in parts]
@@ -700,11 +702,13 @@ class _Walker:
             self.entries(path, _directory_records(self.data, self.volume, extent, size, []), False)
 
 
-def _path_table_records(data: bytes, volume: Volume) -> Iterator[Tuple[int, str, int]]:
+def _path_table_records(data: bytes, volume: Volume,
+                        stop: Optional[List[str]] = None) -> Iterator[Tuple[int, str, int]]:
     """``(parent number, name, extent)`` of each directory of the L-type path table, root first.
 
     No path strings are built: the nesting depth of each directory (the ``/`` count of its path) is
-    tracked as a number, so counting the directories costs a few bytes per entry.
+    tracked as a number, so counting the directories costs a few bytes per entry.  When the table
+    stops before its end, the reason is appended to *stop* (if given).
     """
     data = as_bytes(data)
     start = volume.path_table_lba * volume.block_size
@@ -714,11 +718,17 @@ def _path_table_records(data: bytes, volume: Volume) -> Iterator[Tuple[int, str,
     cap = entry_cap(end - start, 10)
     slashes: List[int] = []  # per directory: the "/" count of its path ("" for the root)
     pos = start
-    while pos + 8 <= end and len(slashes) < cap:
+    reason = ""
+    while pos + 8 <= end:
+        if len(slashes) >= cap:
+            reason = f"more than {cap} directories"
+            break
         name_len = data[pos]
         extent = _u32(data, pos + 2)
         parent = _U16.unpack_from(data, pos + 6)[0]
         if name_len == 0 or pos + 8 + name_len > end:
+            if name_len or any(data[pos:end]):  # zero bytes after the last record are padding
+                reason = "malformed record"
             break
         raw = data[pos + 8:pos + 8 + name_len]
         pos += 8 + name_len + (name_len & 1)
@@ -729,27 +739,34 @@ def _path_table_records(data: bytes, volume: Volume) -> Iterator[Tuple[int, str,
             # only the root's path is empty, so join() inserts a "/" under any other parent
             depth = name.count("/") + (0 if parent == 1 else slashes[parent - 1] + 1)
         else:
+            reason = f"directory {len(slashes) + 1} names parent {parent}, which is not listed before it"
             break  # parents always precede their children
         if depth >= MAX_DEPTH:
+            reason = f"directory nesting deeper than {MAX_DEPTH} levels"
             break
         slashes.append(depth)
         if not len(slashes) & 0xFFF:
             check_cancelled()
         yield parent, name, extent
+    if reason and stop is not None:
+        stop.append(reason)
 
 
-def parse_path_table(data: bytes, volume: Volume) -> List[Tuple[str, int]]:
+def parse_path_table(data: bytes, volume: Volume, stop: Optional[List[str]] = None) -> List[Tuple[str, int]]:
     """Directories listed by the L-type path table as ``(path, extent)``, root first.
 
     The list stops early once its paths would hold more than :data:`MAX_PATH_TABLE_TEXT` characters.
+    The reason of any early stop is appended to *stop* (if given).
     """
     paths: List[str] = []
     result: List[Tuple[str, int]] = []
     text = 0
-    for parent, name, extent in _path_table_records(data, volume):
+    for parent, name, extent in _path_table_records(data, volume, stop):
         path = join(paths[parent - 1], name) if paths else ""
         text += len(path)
         if text > MAX_PATH_TABLE_TEXT:
+            if stop is not None:
+                stop.append(f"paths longer than {MAX_PATH_TABLE_TEXT} characters in all")
             break
         paths.append(path)
         result.append((path, extent))
@@ -775,9 +792,13 @@ def _walk(data: bytes, volume: Volume, rock_ridge: bool, skip: int, sink: Collec
     if root_ok:
         walker.walk_tree()
     else:
-        directories = parse_path_table(data, volume)
+        stop: List[str] = []
+        directories = parse_path_table(data, volume, stop)
         if not directories:
             raise ParseError("root directory and path table are both unusable")
+        if stop:
+            sink.fail("/", f"path table stopped after {len(directories)} directories: {stop[0]}; "
+                      f"at least {len(directories)} directories listed")
         walker.walk_path_table(directories)
     return walker
 

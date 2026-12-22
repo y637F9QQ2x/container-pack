@@ -395,6 +395,28 @@ def test_annotate(plugin_env):
     assert bn.MESSAGES[0][1] == "Placed 2 comments and tags for 2 entries of sample.bin."
 
 
+def test_annotate_in_the_raw_view_does_not_offer_the_raw_view(plugin_env, monkeypatch):
+    raw = _view(CAB)
+    raw.file.fresh_wrappers = True  # the real file.raw returns a new wrapper object on every access
+    assert raw.file.raw is not raw and raw.file.raw == raw and raw.file.raw != _view(CAB)
+    calls = []
+
+    def nothing_placed(view, analysis):  # every offset out of range (e.g. zero-length entries at the end)
+        calls.append(view)
+        return adapter.AnnotateResult(unmapped=len(analysis.entries), view_type=view.view_type)
+
+    monkeypatch.setattr(adapter, "annotate", nothing_placed)
+    bn.queue_response("message_box", bn.MessageBoxButtonResult.YesButton)
+    plugin_env.cmd_annotate(raw)
+    assert calls == [raw]  # annotated once, not again in the "Raw view" it already is
+    (message,) = [text for _title, text, _icon in bn.MESSAGES]
+    assert "not mapped in this Raw view" in message and "Annotate the Raw view instead?" not in message
+    mapped = bn.BinaryView(CAB, start=0x400000, view_type="PE", segments=[], file=raw.file)
+    bn.MESSAGES.clear()
+    plugin_env.cmd_annotate(mapped)  # a mapped view still gets the offer, and the Raw view is annotated
+    assert "Annotate the Raw view instead?" in bn.MESSAGES[0][1] and calls[1:] == [mapped, raw]
+
+
 def test_annotate_explains_missing_offsets(plugin_env):
     view = _view(b.sevenzip_image([("a", b"a" * 100)], method="lzma2"))
     plugin_env.cmd_annotate(view)
@@ -439,6 +461,21 @@ def test_scan_for_embedded_containers(plugin_env, tmp_path):
     plugin_env.cmd_scan(view)
     offset = 0x12c + registry.analyze(CAB).entries[0].offset
     assert view.comments[offset].startswith("[Container Pack] Microsoft Cabinet archive entry docs/readme.txt")
+
+
+def test_a_capped_scan_says_at_least_n_and_warns(plugin_env, monkeypatch):
+    firmware = b"\x00" * 300 + CAB + b"\xff" * 100 + UF2
+    real = registry.scan
+    monkeypatch.setattr(registry, "scan", lambda data, enabled=None: real(data, enabled, limit=1))
+    plugin_env.cmd_scan(_view(firmware, "/fw/blob.bin"))  # the choice is cancelled
+    warnings = [text for level, text in bn.LOG if level == "warn"]
+    assert any(text.startswith("Container Pack: at least 1 containers in blob.bin (scan stopped at the limit)")
+               for text in warnings)
+    bn.LOG.clear()
+    monkeypatch.setattr(registry, "scan", real)
+    plugin_env.cmd_scan(_view(firmware, "/fw/blob.bin"))
+    assert not [text for level, text in bn.LOG if level == "warn"]
+    assert any(text.startswith("Container Pack: 2 containers in blob.bin") for text in _infos())
 
 
 def test_scan_cancellations_and_nothing_found(plugin_env):

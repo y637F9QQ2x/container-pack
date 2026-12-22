@@ -627,7 +627,8 @@ def _annotate_work(bv: Any, task: ContainerTask, base: int = 0, data: Optional[b
     if result.unmapped:
         parts.append(f"{result.unmapped} file offsets are not mapped in this {result.view_type} view")
     raw = adapter.source_view(bv)
-    if result.unmapped and result.placed == 0 and raw is not bv and _ask_yes_no(
+    # BinaryView compares core handles: file.raw returns a new wrapper object on every access
+    if result.unmapped and result.placed == 0 and raw != bv and _ask_yes_no(
             "Annotate entry offsets", "; ".join(parts) + ". Annotate the Raw view instead?"):
         raw_result = adapter.annotate(raw, analysis)
         _tell("Annotate entry offsets", f"Placed {raw_result.placed} comments and tags in the Raw view of {source} "
@@ -667,8 +668,15 @@ def cmd_scan(bv: Any) -> ContainerTask:
                   + ", ".join(registry.get(name).title for name in config.formats) + ")")
             return
         labels = [f"{hit.offset:#x}: {hit.format.title}" for hit in hits]
-        binaryninja.log_info(f"Container Pack: {len(hits)} containers in {source}: " + "; ".join(labels))
-        index = binaryninja.get_choice_input("Container", f"{len(hits)} containers found in {source}", labels)
+        if getattr(hits, "truncated", False):
+            count = f"at least {len(hits)} containers"
+            binaryninja.log_warn(f"Container Pack: {count} in {source} (scan stopped at the limit): "
+                                 + "; ".join(labels))
+            title = f"{count} found in {source} (scan stopped at the limit)"
+        else:
+            binaryninja.log_info(f"Container Pack: {len(hits)} containers in {source}: " + "; ".join(labels))
+            title = f"{len(hits)} containers found in {source}"
+        index = binaryninja.get_choice_input("Container", title, labels)
         if index is None or not 0 <= int(index) < len(hits):
             return
         hit = hits[int(index)]

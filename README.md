@@ -232,6 +232,13 @@ It covers, for every format:
 enum values the plugin uses against a local installation when one is found (set
 `BN_INSTALL_DIR` to point at it); it is skipped otherwise.
 
+Optional environment variables for the tests:
+
+| Variable | Effect |
+|---|---|
+| `BN_INSTALL_DIR` | Binary Ninja installation used by `tests/test_api_conformance.py` |
+| `CONTAINER_PACK_PERF` | when set, the work-bound tests also assert their wall-clock and CPU-time budgets (off by default: shared CI runners are too slow for fixed budgets) |
+
 ## License
 
 The UF2 family names in `container_pack/core/uf2.py` are the data of

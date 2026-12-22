@@ -366,6 +366,7 @@ def _flash_entries(sink: Collector, family: Optional[int], group: Sequence[Block
         image = bytearray(end - start)
         seen: Dict[int, bytes] = {}
         conflicts = 0
+        overlaps = 0  # blocks that start inside earlier ones and disagree with the bytes there
         holes = False
         cursor = start
         for block in members:
@@ -378,6 +379,10 @@ def _flash_entries(sink: Collector, family: Optional[int], group: Sequence[Block
             if block.address > cursor:
                 holes = True
             offset = block.address - start
+            if block.address < cursor:  # blocks are sorted by address: [address, cursor) is already written
+                shared = min(cursor, block.address + len(block.payload)) - block.address
+                if image[offset:offset + shared] != block.payload[:shared]:
+                    overlaps += 1
             image[offset:offset + len(block.payload)] = block.payload
             cursor = max(cursor, block.address + len(block.payload))
         notes = [f"{len(seen)} blocks", _family_text(family), f"base address {start:#010x}"]
@@ -385,6 +390,8 @@ def _flash_entries(sink: Collector, family: Optional[int], group: Sequence[Block
             notes.append("gaps zero-filled")
         if conflicts:
             notes.append(f"{conflicts} conflicting duplicate blocks ignored")
+        if overlaps:
+            notes.append(f"{overlaps} blocks overlap earlier blocks with different data (later block kept)")
         notes.extend(_md5_notes(members, start, image))
         notes.extend(_tag_notes(members))
         notes.extend(numbering)

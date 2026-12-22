@@ -345,6 +345,12 @@ class _Reader:
             parts.append(bytes(size - produced))
         return b"".join(parts)
 
+    def uncovered(self, node: _Node) -> int:
+        """Bytes at the end of a file that its allocation extents do not cover (``content`` zero-fills them)."""
+        if node.embedded is not None:
+            return 0
+        return max(0, node.size - sum(length for _offset, length, _kind in node.extents))
+
     def contiguous_offset(self, node: _Node) -> Optional[int]:
         """File offset of a file whose recorded extents are consecutive in the image, else ``None``."""
         if node.embedded is not None:
@@ -367,6 +373,13 @@ class _Reader:
 
     def listing(self, node: _Node) -> List[Tuple[str, int, int, int]]:
         """``(name, characteristics, partition ref, block)`` for every live FID of a directory."""
+        result, problem = self.partial_listing(node)
+        if problem:
+            raise ParseError(problem)
+        return result
+
+    def partial_listing(self, node: _Node) -> Tuple[List[Tuple[str, int, int, int]], str]:
+        """Like :meth:`listing`, but the FIDs before a damaged one are returned with the problem ("" if none)."""
         if node.size > len(self.data):
             raise ParseError("UDF: directory is larger than the image")
         raw = self.content(node)
@@ -378,21 +391,21 @@ class _Reader:
             if not seen & 0xFFF:
                 check_cancelled()
             if struct.unpack_from("<H", raw, pos)[0] != TAG_FID or not _tag_ok(raw[pos:pos + 16]):
-                raise ParseError(f"UDF: bad file identifier descriptor in directory at {node.location:#x}")
+                return result, f"UDF: bad file identifier descriptor in directory at {node.location:#x}"
             characteristics = raw[pos + 18]
             name_len = raw[pos + 19]
             block, ref = struct.unpack_from("<IH", raw, pos + 24)
             iu_len = struct.unpack_from("<H", raw, pos + 36)[0]
             start = pos + 38 + iu_len
             if start + name_len > len(raw):
-                raise ParseError("UDF: file identifier runs past the directory")
+                return result, "UDF: file identifier runs past the directory"
             name = _cs0(raw[start:start + name_len])
             length = 38 + iu_len + name_len
             pos += (length + 3) & ~3
             if characteristics & (FID_PARENT | FID_DELETED):
                 continue
             result.append((name, characteristics, ref, block))
-        return result
+        return result, ""
 
 
 def _symlink_target(raw: bytes) -> str:
@@ -587,12 +600,14 @@ def extract_into(data: bytes, volume: Volume, sink: Collector, prefix: str = "",
             sink.fail(prefix + "/", "directory listings cover more data than a valid image can; the walk stopped")
             break
         try:
-            children = reader.listing(directory)
+            children, problem = reader.partial_listing(directory)
         except LimitError:
             raise
         except ParseError as exc:
             sink.fail((path or "") + "/", str(exc))
             continue
+        if problem:  # the identifiers before the damaged one are still walked
+            sink.fail((path or "") + "/", problem)
         subdirs = []
         for name, characteristics, ref, block in children:
             processed += 1
@@ -624,7 +639,12 @@ def extract_into(data: bytes, volume: Volume, sink: Collector, prefix: str = "",
                     if dry:
                         continue
                     blob = reader.content(node)
-                    note = "hidden" if characteristics & FID_HIDDEN else ""
+                    notes = ["hidden"] if characteristics & FID_HIDDEN else []
+                    missing = reader.uncovered(node)
+                    if missing:
+                        notes.append(f"allocation extents cover only {node.size - missing} of {node.size} bytes; "
+                                     "tail zero-filled")
+                    note = ", ".join(notes)
                     sink.add(full, blob, reader.contiguous_offset(node), note, mtime=node.mtime, mode=node.mode)
                 elif dry:
                     files += 1

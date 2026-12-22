@@ -610,10 +610,14 @@ class FileMetadata:
         self.filename = filename
         self.original_filename = original_filename if original_filename is not None else filename
         self._raw: Optional["BinaryView"] = None
+        # like the real API: every access returns a new wrapper of the same view (equal, but not identical)
+        self.fresh_wrappers = False
 
     @property
     def raw(self) -> Optional["BinaryView"]:
         """The "Raw" view of the file (``None`` when the test did not attach one)."""
+        if self._raw is not None and self.fresh_wrappers:
+            return _ViewWrapper(self._raw)
         return self._raw
 
 
@@ -642,6 +646,14 @@ class BinaryView:
             self._file._raw = self
 
     # -- identity -------------------------------------------------------------
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, BinaryView):
+            return NotImplemented
+        return _core_view(self) is _core_view(other)  # the real API compares core handles
+
+    def __hash__(self) -> int:
+        return id(_core_view(self))
+
     @property
     def file(self) -> FileMetadata:
         return self._file
@@ -769,6 +781,23 @@ class BinaryView:
     def show_markdown_report(self, title: str, contents: str, plaintext: str = "") -> None:
         self.reports.append((title, contents, plaintext))
         REPORTS.append((title, contents, plaintext))
+
+
+class _ViewWrapper(BinaryView):
+    """Another Python wrapper of an existing view: every read and write goes to the wrapped view."""
+
+    def __init__(self, view: BinaryView) -> None:  # pylint: disable=super-init-not-called
+        object.__setattr__(self, "_wrapped", _core_view(view))
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(object.__getattribute__(self, "_wrapped"), name)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        setattr(object.__getattribute__(self, "_wrapped"), name, value)
+
+
+def _core_view(view: BinaryView) -> BinaryView:
+    return view.__dict__.get("_wrapped", view)
 
 
 FakeBinaryView = BinaryView

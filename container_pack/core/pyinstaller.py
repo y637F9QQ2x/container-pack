@@ -426,6 +426,9 @@ def _pyz_entries(sink: Collector, budget: Budget, label: str, blob: bytes, versi
                 sink.fail(name, "encrypted (PyInstaller --key) and no working key was found in "
                           f"{CRYPTO_KEY_MODULE}", declared_size=item.length)
                 continue
+            if len(stored) < 16:
+                sink.fail(name, "encrypted entry shorter than its 16-byte IV", declared_size=item.length)
+                continue
             stored = _decrypt(stored, key)
         try:
             # one byte above the room: output past it is a limit hit (LimitError), not corrupt data

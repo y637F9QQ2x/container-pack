@@ -108,6 +108,7 @@ SIGNATURES = [
     ("binaryview.py", "BinaryView", "length", []),
     ("binaryview.py", "BinaryView", "start", []),
     ("filemetadata.py", "FileMetadata", "raw", []),
+    ("binaryview.py", "BinaryView", "__eq__", ["other"]),  # the plugin compares views with != (core handles)
     ("filemetadata.py", "FileMetadata", "filename", []),
     ("filemetadata.py", "FileMetadata", "original_filename", []),
     ("plugin.py", "BackgroundTask", "cancelled", []),

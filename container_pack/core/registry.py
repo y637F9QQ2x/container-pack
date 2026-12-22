@@ -28,7 +28,7 @@ from .model import Entry
 from .reader import BytesLike, as_bytes, find
 
 __all__ = ["Format", "Analysis", "Hit", "FORMATS", "names", "get", "detect", "analyze", "scan", "nested",
-           "no_format_message", "SCAN_WINDOW", "MAX_SCAN_HITS"]
+           "no_format_message", "SCAN_WINDOW", "MAX_SCAN_HITS", "ScanHits"]
 
 
 @dataclass(frozen=True)
@@ -99,6 +99,19 @@ class Hit:
 
     offset: int
     format: Format
+
+
+class ScanHits(List[Hit]):
+    """The list :func:`scan` returns; ``truncated`` is True when a cap stopped the search early.
+
+    The search stops after ``limit`` hits, or after ``4 * limit`` rejected
+    candidates of one magic number: then more containers may lie further on,
+    and the count is a lower bound ("at least N").
+    """
+
+    def __init__(self, hits: Iterable[Hit] = (), truncated: bool = False) -> None:
+        super().__init__(hits)
+        self.truncated = truncated
 
 
 def names() -> Tuple[str, ...]:
@@ -260,7 +273,7 @@ def _extent(name: str, window: BytesLike) -> int:
     return 0
 
 
-def scan(data: bytes, enabled: Optional[Iterable[str]] = None, limit: int = MAX_SCAN_HITS) -> List[Hit]:
+def scan(data: bytes, enabled: Optional[Iterable[str]] = None, limit: int = MAX_SCAN_HITS) -> ScanHits:
     """Containers embedded anywhere in *data*, in offset order (a container at offset 0 included).
 
     Every magic-number hit is validated with the format's detector on a
@@ -268,11 +281,13 @@ def scan(data: bytes, enabled: Optional[Iterable[str]] = None, limit: int = MAX_
     inside an earlier container of the same format (the next block of a UF2
     file, a later session of a disc) is not reported again; containers of
     other formats nested inside are.  PyInstaller archives are located by
-    their cookie (searched from the end).
+    their cookie (searched from the end).  The result's ``truncated`` flag
+    says whether the hit or candidate cap stopped the search before the end.
     """
     data = as_bytes(data)
     allowed = set(names() if enabled is None else enabled)
     hits: Dict[int, Format] = {}
+    truncated = False
     covered: Dict[str, List[Tuple[int, int]]] = {}
     for magic, (name, delta) in _MAGICS.items():
         if name not in allowed:
@@ -307,6 +322,10 @@ def scan(data: bytes, enabled: Optional[Iterable[str]] = None, limit: int = MAX_
                     extent = _extent(name, window if name != "uf2" else memoryview(data)[base:])
                     spans.append((base, base + min(extent, len(data) - base)))
             position = find(data, magic, position + 1)
+        if position >= 0:  # a cap stopped this magic's search with candidates left
+            truncated = True
+    if "pyinstaller" in allowed and len(hits) >= limit:
+        truncated = True  # the cookie search was skipped
     if "pyinstaller" in allowed and len(hits) < limit:
         try:
             archive = pyinstaller.find_archive(data)
@@ -316,7 +335,7 @@ def scan(data: bytes, enabled: Optional[Iterable[str]] = None, limit: int = MAX_
             pass
         else:
             hits.setdefault(archive.package_offset, get("pyinstaller"))
-    return [Hit(offset, fmt) for offset, fmt in sorted(hits.items())][:limit]
+    return ScanHits([Hit(offset, fmt) for offset, fmt in sorted(hits.items())][:limit], truncated)
 
 
 def nested(entries: Iterable[Entry], enabled: Optional[Iterable[str]] = None) -> List[Tuple[Entry, Format]]:

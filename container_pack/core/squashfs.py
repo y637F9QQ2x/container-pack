@@ -560,10 +560,10 @@ def _walk(image: _Image, sink: Collector) -> None:
         except LimitError:
             raise
         except ParseError as exc:  # a damaged listing (read lazily, so the entries before the damage are kept)
-            if depth == 0:
-                raise  # the root's: the image cannot be listed at all
+            if depth == 0 and processed == 0:
+                raise  # the root's first entry: the image cannot be listed at all
             stack.pop()
-            sink.fail(prefix, str(exc))
+            sink.fail(prefix if depth else "/", f"root directory listing damaged: {exc}" if depth == 0 else str(exc))
             continue
         processed += 1
         if not processed & 0xFFF:
