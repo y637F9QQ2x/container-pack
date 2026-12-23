@@ -17,6 +17,8 @@ __all__ = ["MAX_ROWS", "md_escape", "render", "row_cap_note", "summary", "descri
 
 #: Rows shown in a report before the remainder is summarised.
 MAX_ROWS = 2000
+#: The command that writes every entry of a container found at a file offset other than 0.
+EMBEDDED_EXTRACT_ALL = "Scan for Embedded Containers > Extract all its entries..."
 #: 1970-01-01 UTC: times are computed from it, which works for any year on every OS.
 _EPOCH = datetime.datetime(1970, 1, 1, tzinfo=datetime.timezone.utc)
 
@@ -85,10 +87,16 @@ def _headline(analysis: Analysis) -> str:
     return text + f", {size_text(analysis.total_size)} in readable entries"
 
 
-def row_cap_note(count: int, max_rows: int = MAX_ROWS) -> str:
-    """What a report cut at *max_rows* of *count* entries says about the rest, and where to find all of them."""
+def row_cap_note(count: int, max_rows: int = MAX_ROWS, *, embedded: bool = False) -> str:
+    """What a report cut at *max_rows* of *count* entries says about the rest, and where to find all of them.
+
+    For an *embedded* container (found by a scan, not at file offset 0) the
+    command that writes every entry is the scan's own action, since the
+    top-level Extract All Entries works only at file offset 0.
+    """
+    command = EMBEDDED_EXTRACT_ALL if embedded else "Extract All Entries"
     return (f"Showing the first {max_rows} of {count} entries (the report lists at most {max_rows}); "
-            f"Extract All Entries writes every readable entry, and its manifest lists every entry.")
+            f"{command} writes every readable entry, and its manifest lists every entry.")
 
 
 def render(source: str, analysis: Analysis, max_rows: int = MAX_ROWS, *, hint: str = "",
@@ -159,8 +167,8 @@ def render(source: str, analysis: Analysis, max_rows: int = MAX_ROWS, *, hint: s
                     + f"{digest or '-':64}  {printable(entry.name)}  [{printable(status)}]")
     if len(entries) > max_rows:
         hidden = len(entries) - max_rows
-        md += ["", f"... {hidden} more entries not shown.", "", row_cap_note(len(entries), max_rows)]
-        text += ["", f"... {hidden} more entries not shown.", row_cap_note(len(entries), max_rows)]
+        md += ["", f"... {hidden} more entries not shown.", "", row_cap_note(len(entries), max_rows, embedded=bool(analysis.base))]
+        text += ["", f"... {hidden} more entries not shown.", row_cap_note(len(entries), max_rows, embedded=bool(analysis.base))]
     return "\n".join(md) + "\n", "\n".join(text) + "\n"
 
 

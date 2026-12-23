@@ -82,3 +82,73 @@ def test_fuzz_never_raises():
         assert installers.identify(data) in installers.KINDS + (None,)
         count += 1
     assert count == _fuzz.ITERATIONS >= 2000
+
+
+def pe_with_body(marker: bytes, at: int, body=0x400, overlay=b"") -> bytes:
+    """A PE image whose .text section holds raw data at 0x400 to 0x400 + *body*, with *marker* *at* bytes into
+    the section, followed by *overlay* (the data appended to the image)."""
+    data = bytearray(pe_image((b".text",)))
+    struct.pack_into("<II", data, 0x188 + 16, body, 0x400)  # SizeOfRawData, PointerToRawData
+    data += bytes(body)
+    data[0x400 + at:0x400 + at + len(marker)] = marker
+    return bytes(data) + overlay
+
+
+NSIS_HEADER = struct.pack("<I", 0) + b"\xef\xbe\xad\xdeNullsoftInst" + bytes(8)
+INNO_ID = b"rDlPtS\xcd\xe6\xd7\x7b\x0b\x2a"
+
+
+def test_markers_inside_a_section_of_the_image_do_not_count():
+    # a program that merely contains the bytes (a string constant, a signature table) is no installer
+    for marker in (NSIS_HEADER, INNO_ID, b"rDlPtS02\x87eVx", b"Inno Setup Setup Data (6.2.2)"):
+        assert installers.identify(pe_with_body(marker, 0x200)) is None, marker
+        assert installers.identify(pe_with_body(marker, 0x200, overlay=bytes(0x400))) is None, marker
+    # the same bytes appended to the image are recognised
+    assert installers.identify(pe_with_body(b"", 0, overlay=NSIS_HEADER)) == "an NSIS installer"
+    assert installers.identify(pe_with_body(b"", 0, overlay=bytes(0x200) + NSIS_HEADER)) == "an NSIS installer"
+    assert installers.identify(pe_with_body(b"", 0, overlay=INNO_ID)) == "an Inno Setup installer"
+    assert installers.identify(pe_with_body(b"", 0, overlay=b"Inno Setup Setup Data (5.5.7)")) == \
+        "an Inno Setup installer"
+
+
+def test_the_image_ends_where_its_headers_or_sections_end():
+    # SizeOfHeaders past the section table, a section that ends past the data, and one with no raw data
+    data = bytearray(pe_image((b".text", b".bss"), size=0x800))
+    struct.pack_into("<I", data, 0x98 + 60, 0x600)  # SizeOfHeaders
+    data[0x404:0x404 + 16] = NSIS_HEADER[4:]
+    assert installers.identify(bytes(data)) is None  # inside the headers
+    data[0x604:0x604 + 16] = NSIS_HEADER[4:]
+    assert installers.identify(bytes(data)) == "an NSIS installer"
+    struct.pack_into("<II", data, 0x188 + 16, 0x10000, 0x400)  # .text reaches past the end of the data
+    assert installers.identify(bytes(data)) is None
+
+
+def test_nsis_first_header_must_start_at_a_512_byte_boundary():
+    for misplaced in (bytes(1), bytes(4), bytes(0x1FF)):
+        assert installers.identify(pe_with_body(b"", 0, overlay=misplaced + NSIS_HEADER)) is None
+    # an unaligned copy before an aligned one does not hide it
+    overlay = bytes(8) + NSIS_HEADER + bytes(0x200 - 8 - len(NSIS_HEADER)) + NSIS_HEADER
+    assert installers.identify(pe_with_body(b"", 0, overlay=overlay)) == "an NSIS installer"
+
+
+def test_inno_offset_table_needs_its_full_signature_where_the_loader_keeps_it():
+    # only the six letters: not enough
+    assert installers.identify(pe_with_body(b"", 0, overlay=b"rDlPtS" + bytes(16))) is None
+    # in the resource section (Inno Setup 5.1.5 and later keep it in an RCDATA resource)
+    data = bytearray(pe_image((b".text", b".rsrc")))
+    struct.pack_into("<II", data, 0x188 + 16, 0x200, 0x400)
+    struct.pack_into("<II", data, 0x188 + 40 + 16, 0x200, 0x600)
+    data += bytes(0x400)
+    data[0x680:0x680 + 12] = INNO_ID
+    assert installers.identify(bytes(data)) == "an Inno Setup installer"
+    data[0x680:0x680 + 12] = bytes(12)
+    data[0x480:0x480 + 12] = INNO_ID  # the same in .text
+    assert installers.identify(bytes(data)) is None
+    # where the old loader header at 0x30 points (the table itself sits in a section here)
+    old = bytearray(pe_with_body(b"rDlPtS02\x87eVx", 0x100))
+    old[0x30:0x3C] = b"Inno" + struct.pack("<II", 0x500, 0x500 ^ 0xFFFFFFFF)
+    assert installers.identify(bytes(old)) == "an Inno Setup installer"
+    struct.pack_into("<I", old, 0x38, 0)  # the complement does not match
+    assert installers.identify(bytes(old)) is None
+    old[0x30:0x3C] = b"Inno" + struct.pack("<II", 0x510, 0x510 ^ 0xFFFFFFFF)  # points next to the table
+    assert installers.identify(bytes(old)) is None

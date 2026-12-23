@@ -543,3 +543,18 @@ def test_a_cut_report_says_how_many_of_how_many_and_where_the_rest_is():
     lines = plaintext.splitlines()
     assert lines[lines.index("... 3 more entries not shown.") + 1] == note
     assert "Showing the first" not in report.render("x", _analysis(entries), max_rows=5)[0]
+
+
+def test_a_cut_report_of_an_embedded_container_names_the_scan_action():
+    import dataclasses
+
+    entries = [Entry(f"e{i}", b"") for i in range(5)]
+    embedded = dataclasses.replace(_analysis(entries), base=0x100)
+    markdown, plaintext = report.render("x", embedded, max_rows=2)
+    note = report.row_cap_note(5, 2, embedded=True)
+    assert note == ("Showing the first 2 of 5 entries (the report lists at most 2); Scan for Embedded Containers > "
+                    "Extract all its entries... writes every readable entry, and its manifest lists every entry.")
+    assert note in markdown and note in plaintext and "Extract All Entries" not in plaintext
+    # at file offset 0 the top-level command is named, as before
+    assert report.row_cap_note(5, 2) == report.row_cap_note(5, 2, embedded=False)
+    assert "Extract All Entries writes" in report.render("x", _analysis(entries), max_rows=2)[1]

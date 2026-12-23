@@ -364,7 +364,8 @@ def _identify_work(bv: Any, task: ContainerTask, base: int = 0, data: Optional[b
     where = f" at offset {base:#x}" if base else ""
     if len(analysis.entries) > report.MAX_ROWS:
         binaryninja.log_warn(f"Container Pack: the report of {source}{where} lists only the first "
-                             f"{report.MAX_ROWS} of {len(analysis.entries)} entries; Extract All Entries writes "
+                             f"{report.MAX_ROWS} of {len(analysis.entries)} entries; "
+                             f"{report.EMBEDDED_EXTRACT_ALL if base else 'Extract All Entries'} writes "
                              f"every readable entry and its manifest lists every entry")
     if analysis.problem:
         binaryninja.log_warn(f"Container Pack: {source}{where} detected as {analysis.format.title}; "
@@ -716,8 +717,8 @@ def _is_valid(bv: Any) -> bool:
 
 COMMANDS: Tuple[Tuple[str, str, Callable[[Any], Any]], ...] = (
     (MENU + "Identify Container",
-     "Show the container format, its header and every entry with size, file offset and SHA-256 "
-     "(nothing is written).",
+     f"Show the container format, its header and its entries (at most {report.MAX_ROWS} rows) with size, "
+     "file offset and SHA-256 (nothing is written).",
      cmd_identify),
     (MENU + "Extract All Entries...",
      "Write every readable entry of the container, with a manifest, into a new folder.",
