@@ -808,7 +808,6 @@ def test_a_report_cut_at_the_row_limit_warns_and_says_where_every_entry_is(plugi
     assert not [text for level, text in bn.LOG if level == "warn"]
 
 
-
 def test_a_cut_report_of_an_embedded_container_names_the_scan_action_that_extracts_it(plugin_env, monkeypatch):
     from container_pack.core import report
 
@@ -835,6 +834,7 @@ def test_the_identify_description_states_the_report_row_limit(plugin_env):
     (description,) = [text for name, text, _action in plugin_env.COMMANDS if name.endswith("Identify Container")]
     assert "every entry" not in description
     assert f"at most {report.MAX_ROWS} rows" in description and "nothing is written" in description
+
 
 def test_unsupported_installers_are_named_when_nothing_is_detected(plugin_env):
     import test_core_installers as installers_test
