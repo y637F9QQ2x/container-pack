@@ -622,7 +622,7 @@ class FileMetadata:
 
 
 class BinaryView:
-    """``bytearray``-backed view (the spec's FakeBinaryView)."""
+    """``bytearray``-backed stand-in for Binary Ninja's ``BinaryView``."""
 
     def __init__(self, data: bytes = b"", start: int = 0, filename: str = "sample.bin",
                  view_type: str = "Raw", segments: Optional[List[Segment]] = None,
