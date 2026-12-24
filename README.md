@@ -24,16 +24,15 @@ polyglot, or an executable that is also a PyInstaller archive), you are asked wh
 one to use (cancelling that choice cancels the command); the report lists the others
 under "Also matches". Every command asks for the password of an encrypted 7-Zip
 archive, also when its header (the list of entries, `-mhe=on`) is encrypted. When no
-format is detected, the message points at Scan for Embedded Containers, which finds
-a container behind a stub (a self-extracting archive) or inside a firmware image.
+format is detected, the message points at Scan for Embedded Containers.
 When the file is an NSIS installer, an Inno Setup installer or a WiX Burn bundle,
 that message (and the one of a scan that finds nothing) also names the installer
-type; these are recognised by their signatures only and are not unpacked.
+type, which is recognized by its signature only.
 
 | Command | What it does |
 |---|---|
 | **Plugins > Container Pack > Identify Container** | Shows a report: format, header details, and every entry with size, file offset (when stored uncompressed and contiguously), modification time, SHA-256 and notes. The report lists at most 2000 entries: for a larger container it says how many are not shown (and the log warns), and the manifest of Extract All Entries lists every entry. Entries that are containers themselves are pointed out. Nothing is written to disk. If the entries cannot be listed (a limit, a missing password, corrupt data), the report still shows the format and header and says why. A small summary is kept in the database metadata (see below); it does not mark the database as modified. |
-| **Plugins > Container Pack > Extract All Entries...** | Parses the file first, then asks for a folder (the input file's folder is suggested) and writes every readable entry into a new subfolder `<file name>.extracted` (or `-2`, `-3`, ... if that exists). Empty directories and modification times are recreated where the format records them; on Linux and macOS, executable bits are recreated too, but only when the Restore executable bits setting is on (it is off by default, because containers are untrusted input). `_container_pack_manifest.json` in that folder lists, for every entry, the original name, the path written, size, file offset, SHA-256 and status. If entries are themselves containers (a CAB inside an MSI, for example) you are offered to unpack them too, into `<entry>.extracted` folders, three levels at most. The outer container and all nested ones share one extraction limit: a nested container that would exceed what is left of it (or cannot be parsed) stays packed, is named in the log, and the others are still unpacked. The completion message counts the outer entries and the nested ones separately. Existing files are never overwritten, and no folder is created when nothing is readable. |
+| **Plugins > Container Pack > Extract All Entries...** | Parses the file first, then asks for a folder (the input file's folder is suggested) and writes every readable entry into a new subfolder `<file name>.extracted` (or `-2`, `-3`, ... if that exists). Empty directories and modification times are recreated where the format records them; on Linux and macOS, executable bits are recreated too, but only when the Restore executable bits setting is on (it is off by default, because containers are untrusted input). `_container_pack_manifest.json` in that folder lists, for every entry, the original name, the path written, size, file offset, SHA-256 and status. If entries are themselves containers (a CAB inside an MSI, for example) you are offered to unpack them too, into `<entry>.extracted` folders, three levels at most. Nested containers share the extraction limit (see Resource limits). The completion message counts the outer entries and the nested ones separately. Existing files are never overwritten, and no folder is created when nothing is readable. |
 | **Plugins > Container Pack > Extract One Entry...** | Lists the readable entries as `#N name (size)`, numbered as in the report, then saves the chosen one to a file you pick. Archives with more than 300 entries first ask for an entry number (`#12`) or part of a path; when that text still matches more than 300 entries you are asked to narrow it down (typing the same text again lists the first 300, and the list says how many are not shown). |
 | **Plugins > Container Pack > Open Entry in New Tab...** | Like Extract One, but writes the entry to a temporary file and opens it in a new tab, e.g. a boot image kernel or an MSI's embedded CAB (which you can then identify in turn). For UF2 images the Open with Options dialog appears so you can set the image base address shown in the entry notes. |
 | **Plugins > Container Pack > Annotate Entry Offsets** | Adds a comment and a "Container entry" tag (browse them in the Tags view) where each entry stored uncompressed in the file begins, in one undo step. Your own comments and tags at those addresses are kept; running it again replaces the comments and tags it placed before instead of adding duplicates. In a Raw view the address is the file offset; in other views the offset is mapped through the view's segments. A message says how many were placed and why the others were not (compressed entries have no file offset; offsets outside the view's segments, e.g. a PE overlay, are not mapped). When nothing could be placed in a PE/ELF view you are offered to annotate the Raw view instead. |
@@ -45,7 +44,7 @@ the report as "not readable" with the reason; their Size column shows the size t
 container records, in parentheses, or `-` when it is unknown.
 
 Entry names come from untrusted data, so before anything is written every path
-component is sanitised: `..`, empty and absolute components are dropped,
+component is sanitized: `..`, empty and absolute components are dropped,
 characters Windows rejects and control characters become `_`, reserved device
 names (`CON`, `NUL`, `COM1`, ...) get a `_` prefix, long components are
 shortened (to 120 characters and 240 UTF-8 bytes, never ending in a dot or space),
@@ -62,9 +61,9 @@ inside the extraction folder.
 |---|---|
 | **UF2** | One image per family ID and contiguous address range (holes of up to 1 MiB are zero-filled, as `uf2conv.py` does; larger holes start a new entry); files carried in file-container blocks. MD5 checksums (flag `0x4000`) are verified, extension tags (version, description, page size, SHA-2, device type) decoded, and missing or repeated block numbers noted. Family IDs are named after the UF2 project's `uf2families.json` (see License). Blocks flagged "not main flash" and invalid blocks are skipped. |
 | **Android sparse image** | The expanded image (RAW, FILL and DONT_CARE chunks; CRC32 chunks are verified and mismatches noted). Real system/vendor images usually expand to 1-8 GiB: raise the extraction limit for them (the report tells you how far). |
-| **Android boot image** (header v0-v4) | `kernel`, `ramdisk`, `second`, `recovery_dtbo`, `dtb`, `boot_signature` as present, laid out as AOSP documents them; the report shows OS version, patch level, board name, command line, and whether the v0-v2 SHA-1 image id matches. An Android Verified Boot footer is reported and its `vbmeta` listed. MediaTek 512-byte section headers are recognised and the payload behind them offered as `<section>.payload`. Unknown header versions are parsed with the v0 layout and flagged. |
+| **Android boot image** (header v0-v4) | `kernel`, `ramdisk`, `second`, `recovery_dtbo`, `dtb`, `boot_signature` as present, laid out as AOSP documents them; the report shows OS version, patch level, board name, command line, and whether the v0-v2 SHA-1 image id matches. An Android Verified Boot footer is reported and its `vbmeta` listed. MediaTek 512-byte section headers are recognized and the payload behind them offered as `<section>.payload`. Unknown header versions are parsed with the v0 layout and flagged. |
 | **Android vendor boot image** (`VNDRBOOT`, v3-v4) | The vendor ramdisk (v3) or each vendor ramdisk fragment with its name, type and board id (v4), the DTB, the vendor ramdisk table and bootconfig. |
-| **7-Zip** | Every coder graph, including BCJ2's four streams and filters in front of any coder: Copy, LZMA, LZMA2, Deflate, Deflate64, BZip2, BCJ2, BCJ (x86), PPC, IA64, ARM, ARMT, SPARC, Delta, SWAP2/SWAP4, and 7zAES (AES-256; a password is asked for, also for encrypted headers, `-mhe=on`). Compressed ("encoded") headers; solid and non-solid archives; empty files and directories; modification times and Unix modes. Unix FIFOs, devices, sockets and symbolic links, and Windows reparse points (`-snl`), are listed but not extracted. Packed-stream, folder and file CRC-32s are verified and mismatches noted. Entries that use PPMd or the ARM64 or RISC-V filters are listed but not decoded (see Limitations). Archives embedded in a self-extractor are found with Scan for Embedded Containers. |
+| **7-Zip** | Every coder graph, including BCJ2's four streams and filters in front of any coder: Copy, LZMA, LZMA2, Deflate, Deflate64, BZip2, BCJ2, BCJ (x86), PPC, IA64, ARM, ARMT, SPARC, Delta, SWAP2/SWAP4, and 7zAES (AES-256; a password is asked for, also for encrypted headers, `-mhe=on`). Compressed ("encoded") headers; solid and non-solid archives; empty files and directories; modification times and Unix modes. Unix FIFOs, devices, sockets and symbolic links, and Windows reparse points (`-snl`), are listed but not extracted. Packed-stream, folder and file CRC-32s are verified and mismatches noted. Entries that use PPMd or the ARM64 or RISC-V filters are listed but not decoded (see Limitations). |
 | **Microsoft Cabinet** | Uncompressed, MSZIP (with history across blocks) and LZX folders (window 32 KiB-2 MiB, Intel E8 translation); data-block checksums are verified; file dates and attributes are kept; files continued from or into another cabinet of a set are reported. Files in Quantum folders are listed but not decoded (see Limitations). |
 | **OLE2 compound file** (MSI, legacy Office, Outlook .msg, ...) | Every stream, named by its storage path; version 3 and 4 files, FAT, MiniFAT and DIFAT chains. The summary property sets (title, author, dates, application, company, ...), the root CLSID and modification time are shown in the report. OLE 1.0 Package objects (`\x01Ole10Native`) are unwrapped into the embedded file, and streams the directory tree no longer reaches are listed under `[orphaned]/`. |
 | **Electron ASAR** | Every file stored in the archive; `integrity` hashes are verified for the whole file and per block (the first bad block is named). Symbolic links (with the in-archive target when it is stored) and files kept in `.asar.unpacked` are listed but not extracted. |
@@ -81,9 +80,10 @@ Containers are hostile input, so every parser is bounded:
   it as they are produced, and separately the total size of all extracted entries
   (so entries that overlap in the file cannot multiply a small input). Hitting the
   limit stops the command; the message says how much would be needed and to what
-  value to raise the setting. When Extract All unpacks nested containers, the limit
-  covers all levels together, and a nested container that does not fit is skipped
-  (with a note) rather than stopping the command.
+  value to raise the setting. When Extract All unpacks nested containers, the outer
+  container and all nested ones share the limit: a nested container that would
+  exceed what is left of it (or cannot be parsed) stays packed and is named in the
+  log, and the command goes on with the other entries.
 * **Input size limit** (default 2048 MiB): larger files are not read.
 * Entry counts are bounded by what the input can describe (and never exceed one
   million), directory nesting is followed to 64 levels, every chain, tree and table
@@ -99,25 +99,26 @@ cancelled, so a long extraction stops soon after you cancel it.
 
 ## Limitations
 
-* **Not decoded, by choice:** some methods have no public specification to write an
-  independent decoder from (only the source code of their reference implementations
-  or, for Quantum, informal reverse-engineering notes), so this plugin lists their
-  entries with the reason instead of decoding them: Quantum-compressed CAB
-  folders; 7-Zip's PPMd method and its ARM64 and RISC-V branch filters; LZO-RLE
-  (bitstream version 1) blocks, which SquashFS never writes. For the same reason
-  the packed stream names of Windows Installer (MSI) databases are shown as
-  stored, in the CJK range, instead of being decoded. 7-Zip, for example, decodes
-  Quantum, PPMd, ARM64, RISC-V and MSI stream names.
-* **Not supported:** NSIS and Inno Setup installers and WiX Burn bundles (named in
-  the message when nothing is detected, not unpacked); multi-volume 7-Zip archives and the external codecs of 7-Zip
-  forks (ZSTD, Brotli, LZ4); SquashFS 1.x; UDF sparable-partition remapping and the
-  VAT of UDF 1.50; decompiling PyInstaller bytecode.
-* **Memory:** the whole input file and every decoded entry are held in memory, so a
-  command can need roughly the input size plus twice the extraction limit. Keep that
-  in mind before raising the limit to several GiB for sparse or disc images.
-* **Speed:** the pure-Python codecs are much slower than native ones (AES in
-  particular); cancel the task if a large container takes too long.
-* **Hostile layouts are cut off, not followed:** ASAR headers larger than 32 MiB are
+* Some methods have no public specification to write an independent decoder from
+  (only the source code of their reference implementations or, for Quantum,
+  informal reverse-engineering notes), so this plugin lists their entries with the
+  reason instead of decoding them: Quantum-compressed CAB folders; 7-Zip's PPMd
+  method and its ARM64 and RISC-V branch filters; LZO-RLE (bitstream version 1)
+  blocks, which SquashFS never writes. For the same reason the packed stream names
+  of Windows Installer (MSI) databases are shown as stored, in the CJK range,
+  instead of being decoded. 7-Zip, for example, decodes Quantum, PPMd, ARM64,
+  RISC-V and MSI stream names.
+* NSIS and Inno Setup installers and WiX Burn bundles are not unpacked, and
+  PyInstaller bytecode is not decompiled; multi-volume 7-Zip archives, the
+  external codecs of 7-Zip forks (ZSTD, Brotli, LZ4), SquashFS 1.x, UDF
+  sparable-partition remapping and the VAT of UDF 1.50 are not supported.
+* The whole input file and every decoded entry are held in memory, so a command
+  can need roughly the input size plus twice the extraction limit. Check the
+  available memory before raising the limit to several GiB for sparse or disc
+  images.
+* The pure-Python codecs (AES above all) are slower than native implementations;
+  cancel the task if a large container takes too long.
+* Hostile layouts stop at a bound: ASAR headers larger than 32 MiB are
   not read; directory trees whose listings repeat entries (SquashFS, UDF) or whose
   directory extents overlap (ISO 9660) stop with a note on the affected folder; UF2
   MD5 ranges that cover an image again and again are counted, not all hashed;
@@ -213,12 +214,12 @@ The test suite runs without Binary Ninja, against a small fake of its API in
 python -m pytest tests/
 ```
 
-It covers, for every format:
+The tests cover:
 
-* known-answer vectors made by the reference tools -- 7-Zip 26.01, `makecab.exe`,
+* known-answer vectors made by the reference tools (7-Zip 26.01, `makecab.exe`,
   Windows structured storage, Windows Installer and the Windows UDF 2.50 driver,
   `mksquashfs` 2.2, 3.4 and 4.7.5, `mkudffs`, `genisoimage`, `xorriso` 1.5.6,
-  `pycdlib` 1.20, AOSP `mkbootimg.py` and PyInstaller's archive writers -- over
+  `pycdlib` 1.20, AOSP `mkbootimg.py` and PyInstaller's archive writers) over
   content of our own (see `tests/vectors/PROVENANCE.md`), and structures assembled
   by hand from the format specifications;
 * LZX streams with every block type (verbatim, aligned offset, uncompressed), E8
@@ -235,7 +236,7 @@ It covers, for every format:
 * seeded mutation fuzzing of every parser (`random.Random(42)`), which must only
   ever produce entries or a `ParseError`.
 
-`tests/test_api_conformance.py` additionally checks the Binary Ninja functions and
+`tests/test_api_conformance.py` also checks the Binary Ninja functions and
 enum values the plugin uses against a local installation when one is found (set
 `BN_INSTALL_DIR` to point at it); it is skipped otherwise.
 
