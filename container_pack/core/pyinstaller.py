@@ -24,7 +24,7 @@ existing decompiler workflows apply):
   decompilers accept them;
 * a PYZ archive (``z``) is listed as is *and* unpacked: its marshalled TOC
   is read by a restricted marshal reader (lists, tuples, dicts, strings,
-  integers -- nothing that executes), and every module becomes
+  integers; nothing that executes), and every module becomes
   ``<archive>_extracted/<dotted/name>.pyc``.  PYZ entries encrypted with
   ``--key`` (PyInstaller 4.0-5.x, AES-128-CTR) are decrypted with the key
   found in the ``pyimod00_crypto_key`` module;

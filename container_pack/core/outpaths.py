@@ -5,7 +5,7 @@ file system they are split on ``/`` and ``\\``, stripped of empty, ``.`` and
 ``..`` components (so nothing can escape the output directory), cleaned of
 characters Windows rejects, kept clear of reserved device names, shortened
 (in characters and in UTF-8 bytes), and finally made unique case-insensitively
-(and normalization-insensitively) -- also against directories other entries
+(and normalization-insensitively), also against directories other entries
 need.
 """
 
@@ -100,8 +100,8 @@ def plan(names: Sequence[str], directories: Sequence[str] = ()) -> List[str]:
     """A unique ``/``-separated relative path for every (file) name, in order.
 
     Uniqueness is case-insensitive (see :func:`path_key`), and a file never
-    takes a path that is needed as a directory -- by another entry below it or
-    by one of the container's own *directories* (see :func:`directory_path`);
+    takes a path that is needed as a directory, whether by another entry below it
+    or by one of the container's own *directories* (see :func:`directory_path`);
     clashes get a ``~N`` suffix.  Directories themselves are not renamed:
     several entries in one folder share it.
     """

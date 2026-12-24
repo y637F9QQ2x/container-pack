@@ -20,7 +20,7 @@ set and a depth limit; if the root directory is unreadable the L-type path
 table is used instead.  Multi-extent and interleaved files are reassembled,
 and extended attribute records in front of the data are skipped.
 
-A UDF file system (:mod:`.udf`) is read too -- on its own (UDF-only images)
+A UDF file system (:mod:`.udf`) is read too, on its own (UDF-only images)
 or next to ISO 9660 ("bridge" discs).  The UDF tree is used when it holds
 more files than the ISO 9660 tree; Windows and most DVD/Blu-ray images keep
 only a stub ``README.TXT`` in the latter, which the report points out.

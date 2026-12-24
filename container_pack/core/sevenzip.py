@@ -10,7 +10,7 @@ header.
 A folder is a small graph of coders: each coder has one output and one or
 more inputs, which are either packed streams or other coders' outputs.  The
 graph is evaluated recursively from the folder's single unbound output, so
-any combination works -- including BCJ2's four inputs and filters in front
+any combination works, including BCJ2's four inputs and filters in front
 of any coder.
 
 Supported coders: Copy, LZMA, LZMA2, Deflate, Deflate64, BZip2, BCJ2, the

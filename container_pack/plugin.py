@@ -278,8 +278,8 @@ def _analyze(bv: Any, task: ContainerTask, base: int = 0,
              data: Optional[bytes] = None) -> Tuple[str, registry.Analysis]:
     """Detect, describe and extract the container (tolerantly: a failure becomes ``Analysis.problem``).
 
-    When the container is encrypted -- its entries, or its whole header so
-    that nothing can be listed -- the password is asked for and the analysis
+    When the container is encrypted (its entries, or its whole header so
+    that nothing can be listed), the password is asked for and the analysis
     repeated with it.  Commands that need the entries call
     :func:`_require_entries` on the result.
     """

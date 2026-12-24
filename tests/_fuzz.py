@@ -1,9 +1,9 @@
 """Deterministic mutation fuzzing shared by the parser tests.
 
 Every parser must, for any input, either return a list of :class:`Entry`
-objects or raise :class:`ParseError` (``LimitError`` included) -- never
-``IndexError``, ``struct.error``, ``RecursionError``, ``MemoryError``, ... --
-and ``detect`` must always return a ``bool``.
+objects or raise :class:`ParseError` (``LimitError`` included), never
+``IndexError``, ``struct.error``, ``RecursionError``, ``MemoryError`` or the
+like; ``detect`` must always return a ``bool``.
 """
 
 from __future__ import annotations

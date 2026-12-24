@@ -9,7 +9,7 @@ most significant first.  A cabinet folder is one stream: a one-bit flag
 (plus a 32-bit size) for the Intel ``E8`` call translation, then blocks.
 Each block starts with a 3-bit type and a 24-bit size:
 
-* verbatim (1) and aligned-offset (2) blocks carry Huffman trees -- the main
+* verbatim (1) and aligned-offset (2) blocks carry Huffman trees: the main
   tree (literals and match headers) and the length tree, sent as length
   deltas against the previous block's trees through a 20-symbol pretree;
   aligned-offset blocks first send an 8-symbol tree for the low three bits

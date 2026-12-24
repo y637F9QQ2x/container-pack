@@ -401,7 +401,7 @@ def _make_directories(root: str, directories: Sequence[Tuple[str, Optional[float
     """Create the container's directories (empty ones included) and apply their modification times.
 
     Every distinct folder is counted once (case-insensitively, spelled like
-    its first occurrence -- see :func:`outpaths.respell`).  Times are applied
+    its first occurrence; see :func:`outpaths.respell`).  Times are applied
     after all folders exist, deepest first, so creating a subfolder cannot
     overwrite the time just set on its parent.  *progress* is polled every
     256 folders (with the file count, as the files are done): a container

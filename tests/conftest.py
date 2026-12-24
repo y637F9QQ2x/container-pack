@@ -1,8 +1,8 @@
 """Test bootstrap.
 
 The fake ``binaryninja`` package must win over any real installation, so its
-directory goes to the front of ``sys.path`` -- and any already-imported real
-module is dropped from ``sys.modules`` -- before anything imports the plugin.
+directory goes to the front of ``sys.path``, and any already-imported real
+module is dropped from ``sys.modules``, before anything imports the plugin.
 The repository root (holding the ``container_pack`` package) and this
 directory (for the helper modules) follow.
 """
